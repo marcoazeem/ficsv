@@ -87,10 +87,19 @@ cargo test --release perf_big_file -- --ignored --nocapture   # 5M-row benchmark
 
 ## Updates
 
-FI CSV checks GitHub for a newer release when it starts (turn this off in Preferences, or use **Help ▸ Check for Updates…**).
-When one is available it shows **Install & Restart**: it downloads the zip for that machine from the latest
-[GitHub Release](../../releases), replaces the app in place and relaunches. To ship an update, bump `version` in
-`Cargo.toml`, commit, and push a tag like `v0.2.2` — CI builds the release and every installed copy picks it up.
+FI CSV checks GitHub for a newer release when it starts (turn this off in Preferences, or use **Check for Updates…**
+in the Help menu, or in the FI CSV menu on macOS). When one is available it says what's new in it and offers
+**Download & Install**: it downloads the zip for that machine from the latest [GitHub Release](../../releases), with
+its progress on show, and replaces the app in place. It then asks before restarting, and unsaved files are asked about first.
+The first launch of the new version shows what's new once; **Help ▸ What's New in FI CSV** shows it again.
+
+To ship an update:
+
+1. Write what changed, for the people using the app, in [`WHATSNEW.md`](WHATSNEW.md). It is built into the app and
+   published as the release's text, above the download notes.
+2. Bump `version` in `Cargo.toml` and commit.
+3. Push a tag like `v0.2.4`. CI builds the release and every installed copy picks it up.
+
 (Versions before 0.2.1 don't include the updater, so those users need to download once manually.)
 
 ## Download (manual)

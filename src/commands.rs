@@ -77,7 +77,8 @@ commands! {
     FindNext => ("Find Next Match", "Edit", ks(NONE, Key::F3)),
     FindPrev => ("Find Previous Match", "Edit", ks(SHIFT, Key::F3)),
     FindAll => ("Find All Matches (count)", "Edit", None),
-    Replace => ("Replace…", "Edit", ks(CMD, Key::H)),
+    // ⌘H hides the app on macOS, where Find & Replace is ⌥⌘F by convention.
+    Replace => ("Replace…", "Edit", if cfg!(target_os = "macos") { ks(CMD_ALT, Key::F) } else { ks(CMD, Key::H) }),
     ReplaceNext => ("Replace Next Match", "Edit", None),
     ReplaceAll => ("Replace All Matches", "Edit", None),
 
@@ -213,8 +214,18 @@ commands! {
     EmailAddresses => ("Email Selected Email Addresses", "Web", None),
 
     // ---- Help ----
+    WhatsNew => ("What's New in FI CSV", "Help", None),
     CheckUpdates => ("Check for Updates…", "Help", None),
     About => ("About FI CSV", "Help", None),
+}
+
+/// Whether `c` may fire from its keyboard shortcut right now: not a grid command while
+/// typing in a text field, and nothing but the launcher while a dialog is open.
+pub fn allowed(c: Cmd, text_focus: bool, modal: bool) -> bool {
+    if modal {
+        return c == Cmd::CommandPalette;
+    }
+    !(text_focus && is_grid_only(c))
 }
 
 /// Commands that edit the grid and must not fire while typing in a text field.
@@ -230,6 +241,245 @@ pub fn shortcut_text(ctx: &egui::Context, c: Cmd) -> String {
 pub const MENUS: &[&str] = &[
     "File", "Edit", "Select", "Insert", "Remove", "Move", "Sort", "Filter", "Transform", "Headers", "Analysis", "View", "Web", "Help",
 ];
+
+/// One row of a menu. The same layout drives the in-window menu bar (Windows, Linux)
+/// and the system menu bar (macOS), so the two can't drift apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    /// A command under its own name.
+    Item(Cmd),
+    /// A command under a shorter label, for rows whose submenu or check mark already
+    /// says the rest ("Theme ▸ Light", "✓ Sidebar").
+    Named(Cmd, &'static str),
+    Sep,
+    Sub(&'static str, &'static [Entry]),
+    /// "Open Recent" and its files (filled in at run time).
+    Recent,
+    /// The transform catalogue (filled in at run time).
+    Transforms,
+}
+
+/// The rows of a top-level menu, grouped so no menu grows taller than a small window.
+pub fn menu(name: &str) -> &'static [Entry] {
+    use Cmd::*;
+    use Entry::*;
+    match name {
+        "File" => &[
+            Item(NewFile),
+            Item(OpenFile),
+            Item(OpenFolder),
+            Recent,
+            Item(GoToFile),
+            Sep,
+            Item(SaveFile),
+            Item(SaveAs),
+            Item(SaveAll),
+            Sub("Save Options", &[Item(SaveVisibleAs), Item(SaveParams)]),
+            Sep,
+            Sub("Reload", &[Item(Reload), Named(ReloadParams, "Reload with Different Parameters")]),
+            Named(ToggleReadOnly, "Read-Only"),
+            Sep,
+            Sub("Import & Export", &[Item(ImportJsonXml), Item(ExportJsonXml), Item(ExportPdf)]),
+            Item(Print),
+            Sep,
+            Sub("Manage File", &[Item(DuplicateFile), Item(RenameFile), Item(MoveFile), Sep, Item(DeleteFile)]),
+            Sub(
+                "Open Externally",
+                &[Named(ShowInFileSystem, "Show in File System"), Named(OpenInTextEditor, "Open in Text Editor"), Named(OpenTerminal, "Open Terminal Here")],
+            ),
+            Sub("Copy to Clipboard", &[Named(CopyFileName, "File Name"), Named(CopyFilePath, "File Path"), Named(CopyFolderPath, "Folder Path")]),
+            Sep,
+            Sub("Switch Tab", &[Named(TabLeft, "To the Left"), Named(TabRight, "To the Right")]),
+            Item(CloseFile),
+            Sub("Close More", &[Item(CloseAll), Item(CloseOthers), Sep, Item(CloseFolder)]),
+            Sep,
+            Item(Exit),
+        ],
+        "Edit" => &[
+            Item(Undo),
+            Item(Redo),
+            Sep,
+            Item(Copy),
+            Item(CopyWithHeader),
+            Item(Cut),
+            Item(Paste),
+            Item(Clear),
+            Item(EditCell),
+            Sep,
+            Item(Find),
+            Item(FindNext),
+            Item(FindPrev),
+            Item(FindAll),
+            Sep,
+            Item(Replace),
+            Item(ReplaceNext),
+            Item(ReplaceAll),
+        ],
+        "Select" => &[
+            Item(SelectAll),
+            Item(SelectRows),
+            Item(SelectCols),
+            Item(SelectTo),
+            Sep,
+            Item(SelectDupRows),
+            Item(SelectDupRowsSelCols),
+            Item(SelectDupCols),
+            Sep,
+            Item(GoToCell),
+            Item(GoTop),
+            Item(GoBottom),
+            Item(GoFarLeft),
+            Item(GoFarRight),
+        ],
+        "Insert" => &[
+            Item(InsertRowsBefore),
+            Item(InsertRowsAfter),
+            Item(InsertRowsMulti),
+            Sep,
+            Item(InsertColsBefore),
+            Item(InsertColsAfter),
+            Item(InsertColsMulti),
+            Sep,
+            Item(InsertCellsDown),
+            Item(InsertCellsRight),
+            Sep,
+            Item(AddIdColumn),
+        ],
+        "Remove" => &[
+            Item(RemoveRows),
+            Item(RemoveCols),
+            Sep,
+            Item(RemoveCellsUp),
+            Item(RemoveCellsLeft),
+            Sep,
+            Item(RemoveDupRows),
+            Item(RemoveDupRowsSelCols),
+            Item(RemoveDupCols),
+            Item(RemoveDupColsSelRows),
+            Sep,
+            Item(RemoveEmptyRows),
+            Item(RemoveEmptyRowsSelCols),
+            Item(RemoveEmptyCols),
+            Item(RemoveEmptyColsSelRows),
+            Sep,
+            Item(RemoveExtraneous),
+            Item(RemoveFilteredHidden),
+        ],
+        "Move" => &[
+            Item(DuplicateRows),
+            Item(DuplicateRowsMulti),
+            Item(DuplicateCols),
+            Item(DuplicateColsMulti),
+            Item(DupDown),
+            Item(DupUp),
+            Sep,
+            Item(MoveCellUp),
+            Item(MoveCellDown),
+            Item(MoveCellLeft),
+            Item(MoveCellRight),
+            Sep,
+            Item(MoveRowsUp),
+            Item(MoveRowsDown),
+            Item(MoveColsLeft),
+            Item(MoveColsRight),
+            Sep,
+            Item(MoveRowsAbove),
+            Item(MoveColsLeftOf),
+        ],
+        "Sort" => &[
+            Item(SortColAsc),
+            Item(SortColDesc),
+            Sep,
+            Item(SortRowAsc),
+            Item(SortRowDesc),
+            Sep,
+            Item(SortCellsVAsc),
+            Item(SortCellsVDesc),
+            Sep,
+            Item(SortCellsHAsc),
+            Item(SortCellsHDesc),
+        ],
+        "Filter" => &[
+            Item(AddFilter),
+            Item(FilterSelCol),
+            Item(FilterSelContents),
+            Item(FilterValues),
+            Sep,
+            Item(ViewFilters),
+            Item(RefreshFilters),
+            Item(RemoveFilters),
+            Sep,
+            Item(HideRows),
+            Item(HideCols),
+            Item(HideAllButRows),
+            Item(HideAllButCols),
+            Item(HideEmptyRows),
+            Item(HideEmptyCols),
+            Sep,
+            Item(ShowAllRows),
+            Item(ShowAllCols),
+        ],
+        "Transform" => &[Transforms, Sep, Item(TransposeTable)],
+        "Headers" => &[Named(ToggleHeader, "Header Row"), Item(SetHeaderRow), Item(RemoveHeader)],
+        "Analysis" => &[
+            Item(OpenAnalysis),
+            Sep,
+            Item(StatsAll),
+            Item(StatsSelCols),
+            Item(StatsSelCells),
+            Item(StatsSelCellsByCols),
+            Sep,
+            Item(ColAnalysisAll),
+            Item(ColAnalysisSel),
+            Sep,
+            Item(UniqueValues),
+            Item(Pivot),
+            Item(ColumnLookup),
+        ],
+        "View" => &[
+            Item(CommandPalette),
+            Item(Preferences),
+            Sep,
+            Named(ToggleSidebar, "Sidebar"),
+            Named(ToggleMetadata, "File Metadata Bar"),
+            Named(ToggleEditorPane, "Editor Pane"),
+            Named(ToggleRowLabels, "Row Labels"),
+            Named(ToggleColLabels, "Column Labels"),
+            Sep,
+            Item(SetColWidth),
+            Item(AutofitCols),
+            Sep,
+            Item(ZoomIn),
+            Item(ZoomOut),
+            Sep,
+            Sub(
+                "Theme",
+                &[
+                    Named(ThemeLight, "Light"),
+                    Named(ThemeDark, "Dark"),
+                    Named(ThemeDracula, "Dracula"),
+                    Named(ThemeSolDark, "Solarized Dark"),
+                    Named(ThemeSolLight, "Solarized Light"),
+                ],
+            ),
+        ],
+        "Web" => &[Item(FollowLinks), Item(WebSearch), Item(MapSearch), Item(EmailAddresses)],
+        "Help" => &[Item(WhatsNew), Item(CheckUpdates), Item(About)],
+        _ => &[],
+    }
+}
+
+/// Every command reachable from `entries`, submenus included.
+#[cfg(test)]
+pub fn menu_commands(entries: &[Entry], out: &mut Vec<Cmd>) {
+    for e in entries {
+        match *e {
+            Entry::Item(c) | Entry::Named(c, _) => out.push(c),
+            Entry::Sub(_, inner) => menu_commands(inner, out),
+            Entry::Sep | Entry::Recent | Entry::Transforms => {}
+        }
+    }
+}
 
 /// Score how well one query word matches `text` (both lowercase). Tiers, best first:
 /// text starts with it > it starts a word > plain substring > letters in order (fuzzy).
@@ -300,6 +550,71 @@ pub fn command_score(query: &str, name: &str, category: &str) -> Option<i32> {
     let in_name = fuzzy_score(query, name).map(|s| s + 3000);
     let with_cat = fuzzy_score(query, &format!("{category} {name}"));
     in_name.max(with_cat)
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    /// Nothing may fall out of the menus when they are regrouped: every command sits in
+    /// exactly one place, in the menu named by its category. ("Transform…" is reached
+    /// through the transform list instead.)
+    #[test]
+    fn every_command_is_in_its_menu_exactly_once() {
+        let mut seen: Vec<Cmd> = Vec::new();
+        for &name in MENUS {
+            let mut here = Vec::new();
+            menu_commands(menu(name), &mut here);
+            assert!(!here.is_empty() || name == "Transform", "menu {name} is empty");
+            for c in &here {
+                assert_eq!(c.category(), name, "{c:?} is filed under {name}");
+            }
+            seen.extend(here);
+        }
+        for &c in ALL {
+            let n = seen.iter().filter(|&&s| s == c).count();
+            let want = if c == Cmd::Transform { 0 } else { 1 };
+            assert_eq!(n, want, "{c:?} appears {n} times in the menus");
+        }
+        assert!(menu("Transform").contains(&Entry::Transforms));
+        assert!(menu("File").contains(&Entry::Recent));
+    }
+
+    /// The bug behind "File won't open": a menu taller than the window. Keep every
+    /// menu, and every submenu, short enough for a small window without scrolling.
+    #[test]
+    fn menus_stay_short() {
+        fn check(name: &str, entries: &[Entry]) {
+            let rows = entries.iter().filter(|e| !matches!(e, Entry::Sep)).count();
+            assert!(rows <= 20, "{name} has {rows} rows");
+            for e in entries {
+                if let Entry::Sub(label, inner) = e {
+                    check(label, inner);
+                }
+            }
+        }
+        for &name in MENUS {
+            check(name, menu(name));
+        }
+    }
+
+    #[test]
+    fn separators_are_tidy() {
+        fn check(name: &str, entries: &[Entry]) {
+            assert!(!matches!(entries.first(), Some(Entry::Sep)) && !matches!(entries.last(), Some(Entry::Sep)), "{name} starts or ends with a separator");
+            for w in entries.windows(2) {
+                assert!(!(w[0] == Entry::Sep && w[1] == Entry::Sep), "{name} has a double separator");
+            }
+            for e in entries {
+                if let Entry::Sub(label, inner) = e {
+                    check(label, inner);
+                }
+            }
+        }
+        for &name in MENUS {
+            check(name, menu(name));
+        }
+    }
 }
 
 #[cfg(test)]

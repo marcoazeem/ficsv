@@ -79,22 +79,34 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      # The release's text is WHATSNEW.md, then a marker line, then the download notes.
+      # The app shows the text above the marker as "What's new" (src/whats_new.rs), so
+      # the marker has to stay as it is.
+      - name: Write the release text
+        run: |
+          {
+            cat WHATSNEW.md
+            printf '\n%s\n\n' "<!-- end of what's new -->"
+            cat <<'EOF'
+          ## Downloads
+          - **macOS (Apple Silicon)**: `ficsv-macos-arm64.zip`
+          - **macOS (Intel)**: `ficsv-macos-x64.zip`
+          - **Windows (64-bit)**: `ficsv-windows-x64.zip`
+          - **Linux (x86-64)**: `ficsv-linux-x64.zip` · **Linux (ARM64)**: `ficsv-linux-arm64.zip`
+
+          The builds are not notarized / code-signed with a paid certificate:
+          - macOS: unzip, then right-click **FI CSV.app** → **Open** the first time (or run `xattr -dr com.apple.quarantine "FI CSV.app"`).
+          - Windows: SmartScreen may warn — click **More info → Run anyway**.
+          - Linux: unzip and run `./install.sh` (installs to `~/.local/bin` with a menu entry), or just run `./ficsv`.
+          EOF
+          } > release-text.md
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*.zip
           generate_release_notes: true
-          body: |
-            ## Downloads
-            - **macOS (Apple Silicon)**: `ficsv-macos-arm64.zip`
-            - **macOS (Intel)**: `ficsv-macos-x64.zip`
-            - **Windows (64-bit)**: `ficsv-windows-x64.zip`
-            - **Linux (x86-64)**: `ficsv-linux-x64.zip` · **Linux (ARM64)**: `ficsv-linux-arm64.zip`
-
-            The builds are not notarized / code-signed with a paid certificate:
-            - macOS: unzip, then right-click **FI CSV.app** → **Open** the first time (or run `xattr -dr com.apple.quarantine "FI CSV.app"`).
-            - Windows: SmartScreen may warn — click **More info → Run anyway**.
-            - Linux: unzip and run `./install.sh` (installs to `~/.local/bin` with a menu entry), or just run `./ficsv`.
+          body_path: release-text.md

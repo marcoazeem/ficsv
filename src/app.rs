@@ -9,17 +9,19 @@ use egui::{Align, Color32, Context, Key, Layout, RichText, Ui};
 use regex::Regex;
 
 use crate::analysis::{AnalysisAction, AnalysisTab, AnalysisWindow};
-use crate::commands::{self, Cmd};
+use crate::commands::{self, Cmd, Entry};
 use crate::doc::{delimiter_label, Document, Filter, LineEnding, LoadOpts, Quoting, SubTable};
 use crate::formats::{self, ExportFormat, PdfOptions};
 use crate::grid::{self, GridEvent};
 use crate::jobs::{self, FindOpts, JobResult, Region, SavePlan};
+use crate::menus;
 use crate::query::{escape_value, Query};
 use crate::settings::{config_dir, ExternalChange, Settings, Theme};
 use crate::table::{col_letter, Param, ParamKind, ParamValues, TableRead};
 use crate::transforms;
 use crate::ui_kit;
 use crate::updater;
+use crate::whats_new;
 
 const MAX_BLOCK: usize = 5_000_000;
 pub const APP_NAME: &str = "FI CSV";
@@ -74,6 +76,11 @@ enum Dialog {
     DeleteFile(usize),
     ExternalChanged(usize),
     About,
+    /// The update window: what it shows follows `App::update`.
+    Update,
+    /// This version's notes. `after_update`: shown unasked, on the first run of a new
+    /// version, rather than from the menu.
+    WhatsNew { after_update: bool },
 }
 
 #[derive(Clone)]
@@ -83,13 +90,66 @@ enum PalItem {
     File(PathBuf),
 }
 
-/// In-app update flow (see updater.rs).
+/// In-app update flow (see updater.rs). Shown by the update window (`Dialog::Update`)
+/// and, while that is closed, by a small card in the corner.
 enum Update {
     Idle,
+    /// `manual`: asked for from the menu, so the outcome is always reported.
     Checking { manual: bool, rx: std::sync::mpsc::Receiver<Result<Option<updater::Release>, String>> },
+    /// A check asked for from the menu found nothing newer.
+    UpToDate,
+    /// `rel`: the release that failed to install; `None` when it was the check that failed.
+    Failed { error: String, rel: Option<updater::Release> },
     Available(updater::Release),
-    Downloading { rel: updater::Release, progress: Arc<std::sync::atomic::AtomicU64>, rx: std::sync::mpsc::Receiver<Result<PathBuf, String>> },
+    Downloading { rel: updater::Release, progress: Arc<updater::Progress>, rx: std::sync::mpsc::Receiver<Result<PathBuf, String>>, rate: Rate },
+    /// Installed on disk; the running app is still the old one until it restarts.
     Ready { version: String, target: PathBuf },
+}
+
+/// Download speed, smoothed so the figure and the time left don't jump about.
+struct Rate {
+    at: Instant,
+    bytes: u64,
+    /// Bytes a second; 0 until there is something to go on.
+    speed: f64,
+}
+
+impl Rate {
+    fn new() -> Self {
+        Rate { at: Instant::now(), bytes: 0, speed: 0.0 }
+    }
+
+    fn update(&mut self, bytes: u64) {
+        let dt = self.at.elapsed().as_secs_f64();
+        if dt >= 0.5 {
+            let now = bytes.saturating_sub(self.bytes) as f64 / dt;
+            self.speed = if self.speed == 0.0 { now } else { self.speed * 0.6 + now * 0.4 };
+            self.at = Instant::now();
+            self.bytes = bytes;
+        }
+    }
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1e6)
+}
+
+/// How far a download is, in words: "4.2 of 12.3 MB · 1.8 MB/s · about 5 s left".
+/// `total` 0 means the size is unknown; `speed` (bytes a second) 0 means not known yet.
+pub(crate) fn download_status(got: u64, total: u64, speed: f64) -> String {
+    let mut out = if total > 0 { format!("{:.1} of {}", got.min(total) as f64 / 1e6, megabytes(total)) } else { megabytes(got) };
+    if speed >= 1.0 {
+        out += &format!(" · {}/s", megabytes(speed as u64));
+        if total > got {
+            let secs = ((total - got) as f64 / speed).ceil() as u64;
+            out += &match secs {
+                0..=1 => " · a moment left".to_string(),
+                2..=89 => format!(" · about {secs} s left"),
+                _ => format!(" · about {} min left", (secs + 30) / 60),
+            };
+        }
+    }
+    out
 }
 
 struct Palette {
@@ -126,6 +186,16 @@ pub struct App {
     update: Update,
     /// Paths still being saved before their tabs close (and whether to quit afterwards).
     close_after_save: Option<(HashSet<PathBuf>, bool)>,
+    /// "Later" was chosen: say no more about the update until it is asked for.
+    update_snoozed: bool,
+    /// Start this (the updated app) once the quit now under way has gone through.
+    restart_into: Option<PathBuf>,
+    /// This is the first run of a newer version: show what's new once nothing else
+    /// is asking for attention.
+    whats_new_due: bool,
+    /// The system menu bar (macOS). `None` means the menus are drawn in the window.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::native_menu::NativeMenu>,
 }
 
 fn fmt_num(n: usize) -> String {
@@ -206,9 +276,112 @@ fn scan_folder(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
+        // Someone who has run FI CSV before gets "What's new" after an update; someone
+        // new gets the welcome screen instead.
+        let returning = crate::settings::exists();
         let settings = Settings::load();
         let font_warning = crate::rtl::install_fonts(&cc.egui_ctx, &settings.dhivehi_font);
-        let mut app = App {
+        let mut app = Self::with_settings(settings);
+        app.note_version(returning);
+        #[cfg(target_os = "macos")]
+        app.install_native_menu(&cc.egui_ctx);
+        app.rescan_folders();
+        if let Some(w) = font_warning {
+            app.msg(w);
+        }
+        if app.settings.check_updates {
+            app.check_updates(&cc.egui_ctx, false);
+        }
+        for f in files {
+            app.open_path(&cc.egui_ctx, &f);
+        }
+        app
+    }
+
+    /// Record which version is running. The first run of a newer one than last time
+    /// shows what's new in it.
+    fn note_version(&mut self, returning: bool) {
+        let current = updater::current_version();
+        let last = std::mem::replace(&mut self.settings.last_version, current.clone());
+        if last != current {
+            self.settings.save();
+            self.whats_new_due = whats_new::due(returning, &last, &current) && !whats_new::bundled().is_empty();
+        }
+    }
+
+    /// The whole app with the given settings and nothing loaded from disk or the
+    /// network, for driving the real UI headlessly.
+    #[cfg(test)]
+    pub fn for_test(ctx: &Context, settings: Settings, files: &[PathBuf]) -> Self {
+        crate::rtl::install_fonts(ctx, "");
+        let mut app = Self::with_settings(settings);
+        for f in files {
+            app.open_path(ctx, f);
+        }
+        app
+    }
+
+    /// Titles of the open tabs.
+    #[cfg(test)]
+    pub fn open_titles(&self) -> Vec<String> {
+        self.docs.iter().map(|d| d.title()).collect()
+    }
+
+    /// As if a check had found `rel`.
+    #[cfg(test)]
+    pub fn offer_update(&mut self, rel: updater::Release) {
+        self.update = Update::Available(rel);
+    }
+
+    /// As if the offered update had been started: the returned handles play the part
+    /// of the thread downloading and installing it.
+    #[cfg(test)]
+    pub fn fake_update(&mut self) -> (Arc<updater::Progress>, std::sync::mpsc::Sender<Result<PathBuf, String>>) {
+        let Update::Available(rel) = &self.update else { panic!("no update on offer") };
+        let (progress, (tx, rx)) = (Arc::new(updater::Progress::new()), std::sync::mpsc::channel());
+        self.update = Update::Downloading { rel: rel.clone(), progress: progress.clone(), rx, rate: Rate::new() };
+        (progress, tx)
+    }
+
+    #[cfg(test)]
+    pub fn update_state(&self) -> &'static str {
+        match self.update {
+            Update::Idle => "idle",
+            Update::Checking { .. } => "checking",
+            Update::UpToDate => "up to date",
+            Update::Failed { .. } => "failed",
+            Update::Available(_) => "available",
+            Update::Downloading { .. } => "downloading",
+            Update::Ready { .. } => "ready",
+        }
+    }
+
+    /// The app that is to be started when the quit under way has gone through.
+    #[cfg(test)]
+    pub fn restart_pending(&self) -> Option<&Path> {
+        self.restart_into.as_deref()
+    }
+
+    /// As if the app had just started: `returning` says whether it has run on this
+    /// machine before, `last_version` is the version that ran then.
+    #[cfg(test)]
+    pub fn start_as(&mut self, returning: bool, last_version: &str) {
+        self.settings.last_version = last_version.to_string();
+        self.note_version(returning);
+    }
+
+    #[cfg(test)]
+    pub fn last_version(&self) -> &str {
+        &self.settings.last_version
+    }
+
+    #[cfg(test)]
+    pub fn mark_unsaved(&mut self) {
+        self.docs[self.active].dirty = true;
+    }
+
+    fn with_settings(settings: Settings) -> Self {
+        App {
             docs: Vec::new(),
             active: 0,
             settings,
@@ -234,18 +407,76 @@ impl App {
             window_title: String::new(),
             update: Update::Idle,
             close_after_save: None,
-        };
-        app.rescan_folders();
-        if let Some(w) = font_warning {
-            app.msg(w);
+            update_snoozed: false,
+            restart_into: None,
+            whats_new_due: false,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
         }
-        if app.settings.check_updates {
-            app.check_updates(&cc.egui_ctx, false);
+    }
+
+    /// Move the menus into the system menu bar (macOS). If that fails, they stay in
+    /// the window.
+    #[cfg(target_os = "macos")]
+    fn install_native_menu(&mut self, ctx: &Context) {
+        let labels: Vec<(&str, Vec<(usize, String)>)> = transforms::grouped(&self.transforms)
+            .into_iter()
+            .map(|(group, items)| (group, items.into_iter().map(|i| (i, transform_label(&self.transforms[i]))).collect()))
+            .collect();
+        match crate::native_menu::NativeMenu::install(ctx, APP_NAME, &labels, &|c| self.checked(c).is_some()) {
+            Ok(menu) => self.native_menu = Some(menu),
+            Err(e) => self.msg(e),
         }
-        for f in files {
-            app.open_path(&cc.egui_ctx, &f);
+    }
+
+    /// Are the menus in the system menu bar rather than in the window?
+    fn has_native_menu(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.native_menu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// Is a text field being typed in, and is a dialog (or the launcher) open? Keyboard
+    /// shortcuts are held back accordingly (see `commands::allowed`).
+    fn input_context(&self, ctx: &Context) -> (bool, bool) {
+        let focused = ctx.memory(|m| m.focused());
+        let text_focus = focused.is_some() && focused != Some(grid::grid_id());
+        let modal = self.prompt.is_some() || self.palette.is_some() || self.dialog.is_some();
+        (text_focus, modal)
+    }
+
+    /// Keep the system menu bar in step with the app, and run what was chosen there.
+    #[cfg(target_os = "macos")]
+    fn native_menu_tick(&mut self, ctx: &Context) {
+        use crate::native_menu::{ItemState, Pick};
+        let Some(mut menu) = self.native_menu.take() else { return };
+        let (text_focus, modal) = self.input_context(ctx);
+        menu.sync(
+            |c| {
+                // The same rule as for shortcuts the window handles itself.
+                let keys = c == Cmd::Exit || commands::allowed(c, text_focus, modal);
+                // Anything can be chosen with the mouse, except from behind a dialog.
+                ItemState { enabled: !modal || keys, keys, checked: self.checked(c) }
+            },
+            &self.settings.recent,
+            modal,
+        );
+        let picks = menu.picks();
+        self.native_menu = Some(menu);
+        for pick in picks {
+            match pick {
+                Pick::Cmd(c) => self.run(ctx, c),
+                Pick::Transform(i) if i < self.transforms.len() => self.run_item(ctx, PalItem::Transform(i)),
+                Pick::Recent(i) => {
+                    if let Some(path) = self.settings.recent.get(i).cloned() {
+                        self.open_path(ctx, Path::new(&path));
+                    }
+                }
+                Pick::ClearRecent => self.clear_recent(),
+                Pick::Transform(_) => {}
+            }
         }
-        app
     }
 
     // ------------------------------------------------------------------
@@ -561,6 +792,7 @@ impl App {
                     }
                 } else {
                     self.close_after_save = None;
+                    self.restart_into = None;
                 }
             }
             Err(e) => self.msg(format!("Saved, but reopening failed: {e}")),
@@ -642,6 +874,7 @@ impl App {
             JobResult::Error(e) => {
                 self.msg(e);
                 self.close_after_save = None; // a failed save cancels "save and close"
+                self.restart_into = None;
                 return;
             }
             JobResult::Done(m) => {
@@ -1479,6 +1712,7 @@ impl App {
             FollowLinks | WebSearch | EmailAddresses | MapSearch => self.web(cmd),
             CheckUpdates => self.check_updates(ctx, true),
             About => self.dialog = Some(Dialog::About),
+            WhatsNew => self.dialog = Some(Dialog::WhatsNew { after_update: false }),
             _ => {}
         }
     }
@@ -2016,9 +2250,22 @@ impl App {
         ui_kit::apply_style(ctx, self.settings.theme, self.settings.font_size, self.settings.animations);
     }
 
+    /// Look for an update. `manual` (from the menu) opens the update window, which
+    /// shows the check and whatever comes of it; otherwise it is silent unless there
+    /// is something to offer.
     fn check_updates(&mut self, ctx: &Context, manual: bool) {
-        if matches!(self.update, Update::Checking { .. } | Update::Downloading { .. }) {
-            return;
+        if manual {
+            self.update_snoozed = false;
+            self.dialog = Some(Dialog::Update);
+        }
+        match &mut self.update {
+            // Something to show already: an update on offer, under way or installed.
+            Update::Available(_) | Update::Downloading { .. } | Update::Ready { .. } | Update::Failed { rel: Some(_), .. } => return,
+            Update::Checking { manual: m, .. } => {
+                *m |= manual;
+                return;
+            }
+            Update::Idle | Update::UpToDate | Update::Failed { rel: None, .. } => {}
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx2 = ctx.clone();
@@ -2027,151 +2274,328 @@ impl App {
             ctx2.request_repaint();
         });
         self.update = Update::Checking { manual, rx };
-        if manual {
-            self.msg("Checking for updates…");
-        }
+    }
+
+    /// Download and install `rel` in the background.
+    fn start_update(&mut self, ctx: &Context, rel: updater::Release) {
+        let progress = Arc::new(updater::Progress::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p2, r2, ctx2) = (progress.clone(), rel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::install(&r2, &p2));
+            ctx2.request_repaint();
+        });
+        self.update = Update::Downloading { rel, progress, rx, rate: Rate::new() };
     }
 
     fn poll_update(&mut self) {
-        let mut message = None;
-        let next = match &self.update {
+        use std::sync::mpsc::TryRecvError::Disconnected;
+        let next = match &mut self.update {
             Update::Checking { manual, rx } => match rx.try_recv() {
                 Ok(Ok(Some(rel))) => Some(Update::Available(rel)),
-                Ok(Ok(None)) => {
-                    if *manual {
-                        message = Some(format!("You're up to date — {APP_NAME} {} is the latest version", updater::current_version()));
-                    }
-                    Some(Update::Idle)
-                }
-                Ok(Err(e)) => {
-                    if *manual {
-                        message = Some(format!("Couldn't check for updates: {e}"));
-                    }
-                    Some(Update::Idle)
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Update::Idle),
+                // Only a check that was asked for reports that there is nothing, or
+                // that it couldn't find out.
+                Ok(Ok(None)) => Some(if *manual { Update::UpToDate } else { Update::Idle }),
+                Ok(Err(error)) => Some(if *manual { Update::Failed { error, rel: None } } else { Update::Idle }),
+                Err(Disconnected) => Some(Update::Idle),
                 Err(_) => None,
             },
-            Update::Downloading { rel, rx, .. } => match rx.try_recv() {
-                Ok(Ok(target)) => Some(Update::Ready { version: rel.version.clone(), target }),
-                Ok(Err(e)) => {
-                    message = Some(format!("Update failed: {e}"));
-                    Some(Update::Available(rel.clone()))
+            Update::Downloading { rel, rx, progress, rate } => {
+                rate.update(progress.bytes());
+                match rx.try_recv() {
+                    Ok(Ok(target)) => Some(Update::Ready { version: rel.version.clone(), target }),
+                    Ok(Err(e)) if e == updater::CANCELLED => Some(Update::Available(rel.clone())),
+                    Ok(Err(error)) => Some(Update::Failed { error, rel: Some(rel.clone()) }),
+                    Err(Disconnected) => Some(Update::Failed { error: "the update stopped unexpectedly".into(), rel: Some(rel.clone()) }),
+                    Err(_) => None,
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Update::Available(rel.clone())),
-                Err(_) => None,
-            },
+            }
             _ => None,
         };
-        if let Some(n) = next {
-            self.update = n;
-        }
-        if let Some(m) = message {
-            self.msg(m);
+        if let Some(next) = next {
+            // News that arrives while the window is closed gets its card back.
+            if !matches!(self.dialog, Some(Dialog::Update)) && matches!(next, Update::Ready { .. } | Update::Failed { .. }) {
+                self.update_snoozed = false;
+            }
+            self.update = next;
         }
     }
 
-    /// Floating card announcing an update, with install progress.
+    /// The download's bar and status line, for the update window and the card.
+    fn update_progress(ui: &mut Ui, rel: &updater::Release, progress: &updater::Progress, rate: &Rate, width: f32) {
+        let weak = ui.visuals().weak_text_color();
+        let got = progress.bytes();
+        let (fraction, status) = match progress.stage() {
+            updater::Stage::Installing => (None, "Installing…".to_string()),
+            updater::Stage::Cancelled => (None, "Cancelling…".to_string()),
+            updater::Stage::Downloading => {
+                let fraction = (rel.asset_size > 0).then(|| (got as f32 / rel.asset_size as f32).min(1.0));
+                let percent = fraction.map(|f| format!("{:.0}% · ", f * 100.0)).unwrap_or_default();
+                (fraction, format!("{percent}{}", download_status(got, rel.asset_size, rate.speed)))
+            }
+        };
+        ui_kit::progress(ui, fraction, width);
+        ui.add_space(2.0);
+        ui.label(RichText::new(status).size(12.0).color(weak));
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+
+    /// How tall a window's list of notes may be: up to `most`, less in a short window,
+    /// so the window's title and buttons stay on screen.
+    fn notes_room(ctx: &Context, most: f32) -> f32 {
+        (ctx.content_rect().height() - 260.0).clamp(90.0, most)
+    }
+
+    /// The update window. Returns whether it stays open.
+    fn update_dialog(&mut self, ctx: &Context) -> bool {
+        use ui_kit::{icon, primary, secondary, Dialog as Dlg};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Do {
+            Nothing,
+            Close,
+            /// Close, and say no more about this update.
+            Later,
+            Install,
+            Cancel,
+            Restart,
+            Retry,
+        }
+        let v = ctx.global_style().visuals.clone();
+        let (accent, warn, weak) = (v.selection.stroke.color, v.warn_fg_color, v.weak_text_color());
+        let unsaved = self.docs.iter().filter(|d| d.dirty).count();
+        let current = updater::current_version();
+        let enter = |ui: &Ui| ui.input(|i| i.key_pressed(Key::Enter));
+        let r = match &self.update {
+            Update::Idle => return false,
+            Update::Checking { .. } => Dlg::new("update", "Checking for updates…").icon(icon::SPARKLE, accent).show(
+                ctx,
+                |ui| {
+                    ui_kit::progress(ui, None, ui.available_width());
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(format!("You have {APP_NAME} {current}.")).size(12.0).color(weak));
+                    Do::Nothing
+                },
+                |ui, act| {
+                    if secondary(ui, "Cancel").clicked() {
+                        *act = Do::Close;
+                    }
+                },
+            ),
+            Update::UpToDate => Dlg::new("update", "You're up to date").icon(icon::CHECK, accent).show(
+                ctx,
+                |ui| {
+                    ui.label(format!("{APP_NAME} {current} is the latest version."));
+                    Do::Nothing
+                },
+                |ui, act| {
+                    if primary(ui, "OK").clicked() || enter(ui) {
+                        *act = Do::Close;
+                    }
+                },
+            ),
+            Update::Failed { error, rel } => {
+                let title = match rel {
+                    Some(rel) => format!("{APP_NAME} {} couldn't be installed", rel.version),
+                    None => "Couldn't check for updates".to_string(),
+                };
+                let retry = if rel.is_some() { Do::Install } else { Do::Retry };
+                Dlg::new("update", title).icon(icon::WARNING, warn).show(
+                    ctx,
+                    |ui| {
+                        ui.label(error.as_str());
+                        ui.label(RichText::new(format!("You still have {APP_NAME} {current}.")).size(12.0).color(weak));
+                        Do::Nothing
+                    },
+                    |ui, act| {
+                        if primary(ui, "Try Again").clicked() {
+                            *act = retry;
+                        }
+                        if secondary(ui, "Close").clicked() {
+                            *act = Do::Later;
+                        }
+                    },
+                )
+            }
+            // With written notes the window is wider and shows them; a release without
+            // any links to its page instead.
+            Update::Available(rel) => Dlg::new("update", format!("{APP_NAME} {} is available", rel.version)).icon(icon::SPARKLE, accent).width(if rel.notes.is_empty() { 420.0 } else { 520.0 }).show(
+                ctx,
+                |ui| {
+                    let size = if rel.asset_size > 0 { format!(" The download is {}.", megabytes(rel.asset_size)) } else { String::new() };
+                    ui.label(format!("You have {current}.{size}"));
+                    if !rel.notes.is_empty() {
+                        ui.add_space(4.0);
+                        whats_new::scroll(ui, "update-notes", &rel.notes, Self::notes_room(ctx, 300.0));
+                    } else if !rel.notes_url.is_empty() {
+                        ui.hyperlink_to(format!("What's new in {}", rel.version), &rel.notes_url);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("You can keep working while it downloads and installs. {APP_NAME} will ask before it restarts.")).size(12.0).color(weak));
+                    Do::Nothing
+                },
+                |ui, act| {
+                    if primary(ui, "Download & Install").clicked() {
+                        *act = Do::Install;
+                    }
+                    if secondary(ui, "Later").clicked() {
+                        *act = Do::Later;
+                    }
+                },
+            ),
+            Update::Downloading { rel, progress, rate, .. } => Dlg::new("update", format!("Updating to {APP_NAME} {}", rel.version)).icon(icon::DOWNLOAD, accent).show(
+                ctx,
+                |ui| {
+                    Self::update_progress(ui, rel, progress, rate, ui.available_width());
+                    Do::Nothing
+                },
+                |ui, act| {
+                    if primary(ui, "Continue in Background").clicked() {
+                        *act = Do::Close;
+                    }
+                    // Once the app is being replaced there is no going back.
+                    let can_cancel = progress.stage() == updater::Stage::Downloading;
+                    if ui.add_enabled_ui(can_cancel, |ui| secondary(ui, "Cancel Update")).inner.clicked() {
+                        *act = Do::Cancel;
+                    }
+                },
+            ),
+            Update::Ready { version, .. } => Dlg::new("update", format!("{APP_NAME} {version} is installed")).icon(icon::CHECK, accent).show(
+                ctx,
+                |ui| {
+                    ui.label(format!("Restart {APP_NAME} to start using it. Until then you stay on {current}."));
+                    if unsaved > 0 {
+                        ui.add_space(6.0);
+                        let files = if unsaved == 1 { "1 file has".to_string() } else { format!("{unsaved} files have") };
+                        ui.label(RichText::new(format!("{files} unsaved changes. You'll be asked what to do with them first.")).size(12.0).color(weak));
+                    }
+                    Do::Nothing
+                },
+                |ui, act| {
+                    if primary(ui, "Restart Now").clicked() {
+                        *act = Do::Restart;
+                    }
+                    if secondary(ui, "Later").clicked() {
+                        *act = Do::Later;
+                    }
+                },
+            ),
+        };
+        let act = if r.inner == Do::Nothing && r.dismissed { Do::Close } else { r.inner };
+        match act {
+            Do::Nothing => return true,
+            Do::Install => {
+                let rel = match &self.update {
+                    Update::Available(rel) | Update::Failed { rel: Some(rel), .. } => Some(rel.clone()),
+                    _ => None,
+                };
+                if let Some(rel) = rel {
+                    self.start_update(ctx, rel);
+                }
+                return true;
+            }
+            Do::Retry => {
+                self.update = Update::Idle;
+                self.check_updates(ctx, true);
+                return true;
+            }
+            Do::Cancel => {
+                // The download thread answers with "cancelled" (back to the offer), or,
+                // if it was already installing, with the installed update.
+                if let Update::Downloading { progress, .. } = &self.update {
+                    progress.cancel();
+                }
+                return true;
+            }
+            Do::Restart => {
+                if let Update::Ready { target, .. } = &self.update {
+                    // Quit the usual way, so unsaved files get their prompt; the new
+                    // version starts once the quit has gone through.
+                    self.restart_into = Some(target.clone());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Do::Later => self.update_snoozed = true,
+            Do::Close => {}
+        }
+        // Closing the window: results that were only being reported are done with.
+        self.update = match std::mem::replace(&mut self.update, Update::Idle) {
+            Update::UpToDate | Update::Failed { rel: None, .. } => Update::Idle,
+            Update::Checking { rx, .. } => Update::Checking { manual: false, rx },
+            Update::Failed { rel: Some(rel), .. } => Update::Available(rel),
+            other => other,
+        };
+        false
+    }
+
+    /// A card in the corner, standing in for the update window while that is closed:
+    /// an update on offer, the download's progress, or a restart that is due.
     fn update_card(&mut self, ctx: &Context) {
         use ui_kit::icon;
-        if matches!(self.update, Update::Idle | Update::Checking { .. }) {
+        if matches!(self.dialog, Some(Dialog::Update)) {
+            return;
+        }
+        let downloading = matches!(self.update, Update::Downloading { .. });
+        let show = downloading || (!self.update_snoozed && matches!(self.update, Update::Available(_) | Update::Ready { .. } | Update::Failed { rel: Some(_), .. }));
+        if !show {
             return;
         }
         let v = ctx.global_style().visuals.clone();
-        let accent = v.selection.stroke.color;
-        let weak = v.weak_text_color();
-        let mut action = 0u8; // 1 install, 2 later, 3 restart
+        let (accent, warn, weak) = (v.selection.stroke.color, v.warn_fg_color, v.weak_text_color());
+        let (mut open, mut later) = (false, false);
         let enter = ui_kit::motion::ease_out(ui_kit::motion::appear(ctx, egui::Id::new("update-card"), ui_kit::motion::POP));
         egui::Area::new(egui::Id::new("update-card"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0 + (1.0 - enter) * 28.0, 104.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(v.window_fill)
-                    .stroke(v.window_stroke)
-                    .shadow(v.popup_shadow)
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(300.0);
-                        ui.horizontal(|ui| {
-                            ui.label(ui_kit::icon_text(icon::SPARKLE, 20.0).color(accent));
+                let r = ui_kit::glass::surface(&v, 14).shadow(v.popup_shadow).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                    ui.set_width(300.0);
+                    let title = |ui: &mut Ui, text: String| ui.label(RichText::new(text).font(ui_kit::semibold(14.0)));
+                    let note = |ui: &mut Ui, text: String| ui.label(RichText::new(text).size(12.0).color(weak));
+                    let (button, dismiss) = ui
+                        .horizontal(|ui| {
+                            let failed = matches!(self.update, Update::Failed { .. });
+                            let (glyph, tint) = if failed { (icon::WARNING, warn) } else { (icon::SPARKLE, accent) };
+                            ui.label(ui_kit::icon_text(glyph, 20.0).color(tint));
                             ui.vertical(|ui| match &self.update {
                                 Update::Available(rel) => {
-                                    ui.label(RichText::new(format!("{APP_NAME} {} is available", rel.version)).font(ui_kit::semibold(14.0)));
-                                    ui.label(RichText::new(format!("You have {}", updater::current_version())).size(12.0).color(weak));
-                                    if !rel.notes_url.is_empty() {
-                                        ui.hyperlink_to(RichText::new("What's new").size(12.0), &rel.notes_url);
-                                    }
+                                    title(ui, format!("{APP_NAME} {} is available", rel.version));
+                                    note(ui, format!("You have {}", updater::current_version()));
+                                    ("View Update…", true)
                                 }
-                                Update::Downloading { rel, progress, .. } => {
-                                    ui.label(RichText::new(format!("Downloading {APP_NAME} {}…", rel.version)).font(ui_kit::semibold(14.0)));
-                                    let got = progress.load(std::sync::atomic::Ordering::Relaxed) as f32;
-                                    let frac = if rel.asset_size > 0 { got / rel.asset_size as f32 } else { 0.0 };
-                                    ui.add(egui::ProgressBar::new(frac.min(1.0)).desired_width(220.0).text(format!("{:.1} / {:.1} MB", got / 1e6, rel.asset_size as f32 / 1e6)));
-                                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                                Update::Downloading { rel, progress, rate, .. } => {
+                                    title(ui, format!("Updating to {APP_NAME} {}", rel.version));
+                                    ui.add_space(2.0);
+                                    Self::update_progress(ui, rel, progress, rate, 240.0);
+                                    ("Details…", false)
                                 }
                                 Update::Ready { version, .. } => {
-                                    ui.label(RichText::new(format!("{APP_NAME} {version} is installed")).font(ui_kit::semibold(14.0)));
-                                    ui.label(RichText::new("Restart to start using it.").size(12.0).color(weak));
+                                    title(ui, format!("{APP_NAME} {version} is installed"));
+                                    note(ui, "Restart to start using it.".into());
+                                    ("Restart…", true)
                                 }
-                                _ => {}
-                            });
-                        });
-                        ui.add_space(8.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &self.update {
-                            Update::Available(_) => {
-                                if ui_kit::primary(ui, "Install & Restart").clicked() {
-                                    action = 1;
+                                Update::Failed { rel, .. } => {
+                                    title(ui, format!("{APP_NAME} {} couldn't be installed", rel.as_ref().map(|r| r.version.as_str()).unwrap_or_default()));
+                                    ("Details…", true)
                                 }
-                                if ui_kit::secondary(ui, "Later").clicked() {
-                                    action = 2;
-                                }
-                            }
-                            Update::Ready { .. } => {
-                                if ui_kit::primary(ui, "Restart Now").clicked() {
-                                    action = 3;
-                                }
-                                if ui_kit::secondary(ui, "Later").clicked() {
-                                    action = 2;
-                                }
-                            }
-                            _ => {}
-                        });
+                                _ => ("", false),
+                            })
+                            .inner
+                        })
+                        .inner;
+                    ui.add_space(8.0);
+                    ui_kit::button_row(ui, |ui| {
+                        // Every button opens the update window, which is where anything
+                        // is decided: nothing is installed or restarted from the card.
+                        open = if dismiss { ui_kit::primary(ui, button).clicked() } else { ui_kit::secondary(ui, button).clicked() };
+                        later = dismiss && ui_kit::secondary(ui, "Later").clicked();
                     });
+                });
+                ui_kit::glass::sheen(ui.painter(), r.response.rect, 14.0, v.dark_mode);
             });
-        match action {
-            1 => {
-                if let Update::Available(rel) = &self.update {
-                    let rel = rel.clone();
-                    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let (p2, r2, ctx2) = (progress.clone(), rel.clone(), ctx.clone());
-                    std::thread::spawn(move || {
-                        let _ = tx.send(updater::install(&r2, &p2));
-                        ctx2.request_repaint();
-                    });
-                    self.update = Update::Downloading { rel, progress, rx };
-                }
-            }
-            2 => {
-                // "Later": hide until the next launch (a Ready update installs on next start anyway).
-                self.update = Update::Idle;
-            }
-            3 => {
-                if self.docs.iter().any(|d| d.dirty) {
-                    self.msg("Save or close your unsaved files first, then restart");
-                } else if let Update::Ready { target, .. } = &self.update {
-                    match updater::relaunch(target) {
-                        Ok(()) => {
-                            self.allow_quit = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        Err(e) => self.msg(format!("Couldn't restart: {e}")),
-                    }
-                }
-            }
-            _ => {}
+        if open {
+            self.dialog = Some(Dialog::Update);
+        } else if later {
+            self.update_snoozed = true;
         }
     }
 
@@ -2309,7 +2733,10 @@ impl App {
                 (Some(p), false) => p.clone(),
                 _ => match rfd::FileDialog::new().set_file_name(d.title()).save_file() {
                     Some(p) => p,
-                    None => return, // cancelled: keep everything open
+                    None => {
+                        self.restart_into = None;
+                        return; // cancelled: keep everything open
+                    }
                 },
             };
             waiting.insert(target.clone());
@@ -2333,9 +2760,7 @@ impl App {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        let focused = ctx.memory(|m| m.focused());
-        let text_focus = focused.is_some() && focused != Some(grid::grid_id());
-        let modal = self.prompt.is_some() || self.palette.is_some() || self.dialog.is_some();
+        let (text_focus, modal) = self.input_context(ctx);
         let mut cmds: Vec<Cmd> = commands::ALL.iter().copied().filter(|c| c.shortcut().is_some()).collect();
         let weight = |c: &Cmd| {
             let m = c.shortcut().unwrap().modifiers;
@@ -2348,10 +2773,7 @@ impl App {
                 fire.push(Cmd::Redo);
             }
             for c in cmds {
-                if (text_focus || modal) && commands::is_grid_only(c) {
-                    continue;
-                }
-                if modal && !matches!(c, Cmd::CommandPalette) {
+                if !commands::allowed(c, text_focus, modal) {
                     continue;
                 }
                 if i.consume_shortcut(&c.shortcut().unwrap()) {
@@ -2364,47 +2786,102 @@ impl App {
         }
     }
 
+    /// The in-window menu bar (Windows and Linux; macOS has the system menu bar).
     fn menu_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let mut run = None;
-        let mut tops: Vec<egui::Response> = Vec::new();
-        egui::MenuBar::new().ui(ui, |ui| {
-            for &menu in commands::MENUS {
-                let top = ui.menu_button(menu, |ui| {
-                    if menu == "File" {
-                        ui.menu_button("Open Recent", |ui| {
-                            for r in self.settings.recent.clone() {
-                                if ui.button(&r).clicked() {
-                                    self.open_path(&ctx, Path::new(&r));
+        let checks: Vec<bool> = commands::MENUS.iter().map(|m| self.has_checks(commands::menu(m))).collect();
+        menus::bar(ui, commands::MENUS, &checks, |ui, i| self.menu_rows(ui, commands::menu(commands::MENUS[i]), &mut run));
+        if let Some(item) = run {
+            self.run_item(&ctx, item);
+        }
+    }
+
+    /// Whether `c` stands for something that is on or off right now (shown as a check
+    /// mark in menus). `None` for ordinary commands.
+    pub(crate) fn checked(&self, c: Cmd) -> Option<bool> {
+        let s = &self.settings;
+        let doc = self.docs.get(self.active);
+        Some(match c {
+            Cmd::ToggleSidebar => s.show_sidebar,
+            Cmd::ToggleMetadata => s.show_metadata,
+            Cmd::ToggleEditorPane => s.show_editor_pane,
+            Cmd::ToggleRowLabels => s.show_row_labels,
+            Cmd::ToggleColLabels => s.show_col_labels,
+            Cmd::ToggleReadOnly => doc.is_some_and(|d| d.read_only),
+            Cmd::ToggleHeader => doc.is_some_and(|d| d.has_header),
+            Cmd::ThemeLight => s.theme == Theme::Light,
+            Cmd::ThemeDark => s.theme == Theme::Dark,
+            Cmd::ThemeDracula => s.theme == Theme::Dracula,
+            Cmd::ThemeSolDark => s.theme == Theme::SolarizedDark,
+            Cmd::ThemeSolLight => s.theme == Theme::SolarizedLight,
+            _ => return None,
+        })
+    }
+
+    fn has_checks(&self, entries: &[Entry]) -> bool {
+        entries.iter().any(|e| matches!(*e, Entry::Item(c) | Entry::Named(c, _) if self.checked(c).is_some()))
+    }
+
+    /// The rows of a menu, from the shared layout in `commands::menu`.
+    fn menu_rows(&mut self, ui: &mut Ui, entries: &[Entry], run: &mut Option<PalItem>) {
+        for e in entries {
+            match *e {
+                Entry::Item(c) => self.menu_cmd(ui, c, c.name(), run),
+                Entry::Named(c, label) => self.menu_cmd(ui, c, label, run),
+                Entry::Sep => menus::separator(ui),
+                Entry::Sub(label, inner) => {
+                    let checks = self.has_checks(inner);
+                    menus::submenu(ui, label, checks, |ui| self.menu_rows(ui, inner, run));
+                }
+                Entry::Recent => {
+                    let recent = self.settings.recent.clone();
+                    menus::submenu(ui, "Open Recent", false, |ui| {
+                        if recent.is_empty() {
+                            menus::note(ui, "No Recent Files");
+                            return;
+                        }
+                        for r in &recent {
+                            let (name, folder) = menus::path_parts(r);
+                            if menus::item(ui, &name, &folder, None).on_hover_text(r).clicked() {
+                                *run = Some(PalItem::File(PathBuf::from(r)));
+                                ui.close();
+                            }
+                        }
+                        menus::separator(ui);
+                        if menus::item(ui, "Clear Recent Files", "", None).clicked() {
+                            self.clear_recent();
+                            ui.close();
+                        }
+                    });
+                }
+                Entry::Transforms => {
+                    for (group, items) in transforms::grouped(&self.transforms) {
+                        menus::submenu(ui, group, false, |ui| {
+                            for i in items {
+                                if menus::item(ui, &transform_label(&self.transforms[i]), "", None).clicked() {
+                                    *run = Some(PalItem::Transform(i));
                                     ui.close();
                                 }
                             }
                         });
                     }
-                    if menu == "Transform" {
-                        for (i, t) in self.transforms.iter().enumerate() {
-                            if ui.button(t.name).clicked() {
-                                run = Some(PalItem::Transform(i));
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                    }
-                    for &c in commands::ALL.iter().filter(|c| c.category() == menu && **c != Cmd::Transform) {
-                        let sc = commands::shortcut_text(&ctx, c);
-                        if ui.add(egui::Button::new(c.name()).shortcut_text(sc)).clicked() {
-                            run = Some(PalItem::Cmd(c));
-                            ui.close();
-                        }
-                    }
-                });
-                tops.push(top.response);
+                }
             }
-        });
-        menu_hover_switch(&ctx, &tops);
-        if let Some(item) = run {
-            self.run_item(&ctx, item);
         }
+    }
+
+    fn menu_cmd(&mut self, ui: &mut Ui, c: Cmd, label: &str, run: &mut Option<PalItem>) {
+        let shortcut = commands::shortcut_text(ui.ctx(), c);
+        if menus::item(ui, label, &shortcut, self.checked(c)).clicked() {
+            *run = Some(PalItem::Cmd(c));
+            ui.close();
+        }
+    }
+
+    pub(crate) fn clear_recent(&mut self) {
+        self.settings.recent.clear();
+        self.settings.save();
     }
 
     fn run_item(&mut self, ctx: &Context, item: PalItem) {
@@ -3117,6 +3594,10 @@ impl App {
                     3 => keep = false,
                     _ => keep = !r.dismissed,
                 }
+                if !keep && after.is_none() {
+                    // Cancelled: a restart for an update must not happen at some later quit.
+                    self.restart_into = None;
+                }
             }
             Dialog::DeleteFile(i) => {
                 let i = *i;
@@ -3176,6 +3657,26 @@ impl App {
                     after = Some(Box::new(move |app, ctx| app.reload(ctx, i, None)));
                 }
                 keep = r.inner == 0 && !r.dismissed;
+            }
+            Dialog::Update => keep = self.update_dialog(ctx),
+            Dialog::WhatsNew { after_update } => {
+                let notes = whats_new::bundled();
+                let title = format!("What's new in {APP_NAME} {}", updater::current_version());
+                let room = Self::notes_room(ctx, 440.0);
+                let r = Dlg::new("whats-new", title).icon(icon::SPARKLE, accent).width(520.0).show(
+                    ctx,
+                    |ui| {
+                        whats_new::scroll(ui, "whats-new-notes", &notes, room);
+                        false
+                    },
+                    |ui, done| {
+                        let label = if *after_update { "Continue" } else { "Done" };
+                        if primary(ui, label).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                            *done = true;
+                        }
+                    },
+                );
+                keep = !r.inner && !r.dismissed;
             }
             Dialog::About => {
                 let logo = self.logo(ctx);
@@ -3514,9 +4015,11 @@ impl App {
                     .collapsible(false)
                     .resizable(false)
                     .default_width(500.0)
+                    // Room for the whole list in a window of ordinary size; it scrolls in a short one.
+                    .default_height(660.0)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ctx, |ui| {
-                        egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(600.0).show(ui, |ui| {
                             section(ui, "Appearance");
                             ui.horizontal_wrapped(|ui| {
                                 for t in Theme::ALL {
@@ -3544,17 +4047,17 @@ impl App {
                                 ui.end_row();
                             });
                             section(ui, "Table");
-                            egui::Grid::new("prefs-t").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-                                ui.checkbox(&mut s.shade_rows, "Shade alternate rows");
-                                ui.checkbox(&mut s.shade_cols, "Shade alternate columns");
+                            egui::Grid::new("prefs-t").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
+                                ui_kit::labeled_switch(ui, &mut s.shade_rows, "Shade alternate rows");
+                                ui_kit::labeled_switch(ui, &mut s.shade_cols, "Shade alternate columns");
                                 ui.end_row();
-                                ui.checkbox(&mut s.highlight_cursor_cross, "Highlight row & column");
-                                ui.checkbox(&mut s.col_letters, "Columns as letters");
+                                ui_kit::labeled_switch(ui, &mut s.highlight_cursor_cross, "Highlight row & column");
+                                ui_kit::labeled_switch(ui, &mut s.col_letters, "Columns as letters");
                                 ui.end_row();
-                                ui.checkbox(&mut s.show_row_labels, "Row numbers");
-                                ui.checkbox(&mut s.show_col_labels, "Column labels");
+                                ui_kit::labeled_switch(ui, &mut s.show_row_labels, "Row numbers");
+                                ui_kit::labeled_switch(ui, &mut s.show_col_labels, "Column labels");
                                 ui.end_row();
-                                ui.checkbox(&mut s.animations, "Animations").on_hover_text("Fluid motion: sliding panels, gliding cursor, dialog transitions");
+                                ui_kit::labeled_switch(ui, &mut s.animations, "Animations").on_hover_text("Fluid motion: sliding panels, gliding cursor, dialog transitions");
                                 ui.end_row();
                             });
                             egui::Grid::new("prefs-t2").num_columns(2).spacing([16.0, 8.0]).min_col_width(170.0).show(ui, |ui| {
@@ -3569,15 +4072,15 @@ impl App {
                                 ui.end_row();
                             });
                             section(ui, "Files");
-                            egui::Grid::new("prefs-f").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-                                ui.checkbox(&mut s.default_header, "First row is a header");
-                                ui.checkbox(&mut s.auto_detect_delimiter, "Auto-detect delimiter");
+                            egui::Grid::new("prefs-f").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
+                                ui_kit::labeled_switch(ui, &mut s.default_header, "First row is a header");
+                                ui_kit::labeled_switch(ui, &mut s.auto_detect_delimiter, "Auto-detect delimiter");
                                 ui.end_row();
-                                ui.checkbox(&mut s.retain_filters_on_refresh, "Keep filters on reload");
-                                ui.checkbox(&mut s.save_after_each_edit, "Save after each edit");
+                                ui_kit::labeled_switch(ui, &mut s.retain_filters_on_refresh, "Keep filters on reload");
+                                ui_kit::labeled_switch(ui, &mut s.save_after_each_edit, "Save after each edit");
                                 ui.end_row();
-                                ui.checkbox(&mut s.show_toolbar, "Show toolbar");
-                                ui.checkbox(&mut s.check_updates, "Check for updates on launch");
+                                ui_kit::labeled_switch(ui, &mut s.show_toolbar, "Show toolbar");
+                                ui_kit::labeled_switch(ui, &mut s.check_updates, "Check for updates on launch");
                                 ui.end_row();
                             });
                             egui::Grid::new("prefs-f2").num_columns(2).spacing([16.0, 8.0]).min_col_width(170.0).show(ui, |ui| {
@@ -3719,44 +4222,30 @@ impl App {
 
     fn context_menu(&mut self, ui: &mut Ui) -> Option<Cmd> {
         let mut out = None;
-        let mut item = |ui: &mut Ui, c: Cmd| {
-            if ui.button(c.name()).clicked() {
-                out = Some(c);
-                ui.close();
+        let groups: [&[Cmd]; 4] = [
+            &[Cmd::Copy, Cmd::CopyWithHeader, Cmd::Cut, Cmd::Paste, Cmd::Clear],
+            &[Cmd::InsertRowsBefore, Cmd::InsertRowsAfter, Cmd::InsertColsBefore, Cmd::InsertColsAfter, Cmd::RemoveRows, Cmd::RemoveCols],
+            &[Cmd::SortColAsc, Cmd::SortColDesc, Cmd::FilterSelContents, Cmd::FilterSelCol, Cmd::HideRows, Cmd::HideCols],
+            &[Cmd::UniqueValues, Cmd::StatsSelCols, Cmd::SetHeaderRow, Cmd::FollowLinks],
+        ];
+        for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                menus::separator(ui);
             }
-        };
-        for c in [Cmd::Copy, Cmd::CopyWithHeader, Cmd::Cut, Cmd::Paste, Cmd::Clear] {
-            item(ui, c);
-        }
-        ui.separator();
-        for c in [Cmd::InsertRowsBefore, Cmd::InsertRowsAfter, Cmd::InsertColsBefore, Cmd::InsertColsAfter, Cmd::RemoveRows, Cmd::RemoveCols] {
-            item(ui, c);
-        }
-        ui.separator();
-        for c in [Cmd::SortColAsc, Cmd::SortColDesc, Cmd::FilterSelContents, Cmd::FilterSelCol, Cmd::HideRows, Cmd::HideCols] {
-            item(ui, c);
-        }
-        ui.separator();
-        for c in [Cmd::UniqueValues, Cmd::StatsSelCols, Cmd::SetHeaderRow, Cmd::FollowLinks] {
-            item(ui, c);
+            for &c in *group {
+                if menus::item(ui, c.name(), &commands::shortcut_text(ui.ctx(), c), None).clicked() {
+                    out = Some(c);
+                    ui.close();
+                }
+            }
         }
         out
     }
 }
 
-/// Like native menu bars: while one top-level menu is open, hovering another title switches to it.
-pub fn menu_hover_switch(ctx: &Context, tops: &[egui::Response]) {
-    let ids: Vec<egui::Id> = tops.iter().map(egui::Popup::default_response_id).collect();
-    if let Some(open) = ids.iter().position(|&id| egui::Popup::is_id_open(ctx, id)) {
-        let pointer = ctx.pointer_hover_pos();
-        if let Some(k) = tops.iter().position(|r| pointer.is_some_and(|p| r.rect.contains(p))) {
-            if k != open {
-                egui::Popup::close_id(ctx, ids[open]);
-                egui::Popup::open_id(ctx, ids[k]);
-                ctx.request_repaint();
-            }
-        }
-    }
+/// A transform's menu label: with an ellipsis when it asks for parameters first.
+pub(crate) fn transform_label(t: &transforms::Transform) -> String {
+    if t.params.is_empty() { t.name.to_string() } else { format!("{}…", t.name) }
 }
 
 fn trim_f(x: f64) -> String {
@@ -3816,10 +4305,16 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             let dirty: Vec<usize> =
                 if self.allow_quit { Vec::new() } else { (0..self.docs.len()).filter(|&i| self.docs[i].dirty).collect() };
+            // Restarting for an update: start the new version as this one goes.
+            let restart = if dirty.is_empty() { self.restart_into.take().map(|target| updater::relaunch(&target)) } else { None };
             if !dirty.is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::ConfirmClose { tabs: dirty, quit: true });
-            } else if cfg!(target_os = "macos") {
+            } else if let Some(Err(e)) = restart {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.allow_quit = false;
+                self.msg(format!("Couldn't restart: {e}"));
+            } else if cfg!(all(target_os = "macos", not(test))) {
                 // Exit before the NSWindow is torn down. On Touch Bar Macs, AppKit's Touch Bar
                 // observer throws an uncaught NSException (KVO removeObserver) on the run-loop
                 // pass after the winit window closes, which aborts the process and shows a
@@ -3844,6 +4339,8 @@ impl eframe::App for App {
         self.update_views(&ctx);
         self.check_external_changes(&ctx);
         self.handle_shortcuts(&ctx);
+        #[cfg(target_os = "macos")]
+        self.native_menu_tick(&ctx);
 
         let v = ctx.global_style().visuals.clone();
         let bar = |m: egui::Margin| egui::Frame::new().fill(v.panel_fill).inner_margin(m);
@@ -3861,7 +4358,9 @@ impl eframe::App for App {
                 }
             }};
         }
-        egui::Panel::top("menu").frame(bar(egui::Margin::symmetric(8, 2))).show(ui, |ui| self.menu_bar(ui));
+        if !self.has_native_menu() {
+            egui::Panel::top("menu").frame(bar(egui::Margin::symmetric(8, 2))).show(ui, |ui| self.menu_bar(ui));
+        }
         slide!(egui::Panel::top("toolbar").frame(bar(egui::Margin::symmetric(8, 3))), self.settings.show_toolbar, |ui| self.toolbar(ui));
         if !self.docs.is_empty() {
             egui::Panel::top("tabs").frame(bar(egui::Margin { left: 8, right: 8, top: 2, bottom: 0 })).show(ui, |ui| self.tab_bar(ui));
@@ -3892,7 +4391,7 @@ impl eframe::App for App {
                 if let Some(d) = self.docs.get_mut(self.active) {
                     let out = grid::show(ui, d, &self.settings, find_re.as_ref());
                     ev = out.event;
-                    out.response.context_menu(|ui| ctx_cmd = self.context_menu(ui));
+                    menus::context(&out.response, |ui| ctx_cmd = self.context_menu(ui));
                 }
             });
         }
@@ -3925,6 +4424,11 @@ impl eframe::App for App {
         self.update_card(&ctx);
         self.palette_ui(&ctx);
         self.prompt_ui(&ctx);
+        // After an update, once no other window is up (opening a file can ask things).
+        if self.whats_new_due && self.dialog.is_none() {
+            self.whats_new_due = false;
+            self.dialog = Some(Dialog::WhatsNew { after_update: true });
+        }
         self.dialogs(&ctx);
         if let Some((m, t)) = &self.status {
             let low = m.to_lowercase();

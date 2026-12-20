@@ -33,6 +33,7 @@ pub mod icon {
     pub const INFO: &str = "\u{E2CE}";
     pub const CARET_UP: &str = "\u{E13C}";
     pub const CARET_DOWN: &str = "\u{E136}";
+    pub const CARET_RIGHT: &str = "\u{E13A}";
     pub const CASE: &str = "\u{E6EE}";
     pub const REGEX: &str = "\u{E0AA}";
     pub const BRACKETS: &str = "\u{E85E}";
@@ -182,11 +183,13 @@ pub fn visuals(theme: Theme) -> Visuals {
     v.error_fg_color = if p.dark { hex(0xF87171) } else { hex(0xDC2626) };
     v.selection.bg_fill = p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.30 });
     v.selection.stroke = Stroke::new(1.5, p.accent);
-    v.window_corner_radius = CornerRadius::same(12);
-    v.menu_corner_radius = CornerRadius::same(8);
-    v.window_stroke = Stroke::new(1.0, p.stroke);
-    v.window_shadow = Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }) };
-    v.popup_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) };
+    // Floating surfaces are glass: a hairline edge that catches the light rather than a
+    // solid border, generous corners and a soft lift (see `glass`).
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_stroke = Stroke::new(1.0, glass::edge(p.dark));
+    v.window_shadow = Shadow { offset: [0, 12], blur: 36, spread: 0, color: Color32::from_black_alpha(if p.dark { 120 } else { 40 }) };
+    v.popup_shadow = Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.dark { 100 } else { 32 }) };
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.panel;
@@ -334,6 +337,58 @@ pub mod motion {
         cur
     }
 
+    /// A spring towards `target`: about a third of a second with a little overshoot,
+    /// like the controls in macOS. Keeps its position and speed between frames under
+    /// `id` and asks for frames only while it moves.
+    pub fn spring(ctx: &Context, id: Id, target: f32) -> f32 {
+        if !enabled(ctx) {
+            return target;
+        }
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 1.0 / 20.0);
+        let (mut x, mut v) = ctx.data(|d| d.get_temp::<(f32, f32)>(id)).unwrap_or((target, 0.0));
+        // Stiffness for a ~0.3 s response; damping a little under critical.
+        let (k, c) = (380.0f32, 2.0 * 380.0f32.sqrt() * 0.86);
+        let mut left = dt;
+        while left > 0.0 {
+            let h = left.min(1.0 / 120.0);
+            let a = -k * (x - target) - c * v;
+            v += a * h;
+            x += v * h;
+            left -= h;
+        }
+        if !x.is_finite() || ((x - target).abs() < 0.05 && v.abs() < 0.5) {
+            x = target;
+            v = 0.0;
+        } else {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (x, v)));
+        x
+    }
+
+    /// How fast the spring under `id` is moving (points per second).
+    pub fn spring_speed(ctx: &Context, id: Id) -> f32 {
+        ctx.data(|d| d.get_temp::<(f32, f32)>(id)).map_or(0.0, |(_, v)| v.abs())
+    }
+
+    /// Put the spring under `id` at `value`, at rest (no travel from where it was).
+    pub fn spring_set(ctx: &Context, id: Id, value: f32) {
+        ctx.data_mut(|d| d.insert_temp(id, (value, 0.0f32)));
+    }
+
+    /// A popup unfolding from its top-left corner (the corner it hangs from). It only
+    /// ever grows into its final place, so it never covers what it was opened from.
+    pub fn unfold(ctx: &Context, id: Id, resp: &Response) {
+        let t = ease_out(appear(ctx, id, FAST));
+        let tf = if t >= 1.0 {
+            TSTransform::IDENTITY
+        } else {
+            let s = 0.94 + 0.06 * t;
+            TSTransform::new(resp.rect.left_top().to_vec2() * (1.0 - s), s)
+        };
+        ctx.set_transform_layer(resp.layer_id, tf);
+    }
+
     /// Scale-and-settle entrance for a floating layer (dialog, window).
     /// Call every frame the layer is shown, after showing it.
     pub fn pop_in(ctx: &Context, id: Id, resp: &Response) {
@@ -359,6 +414,204 @@ pub mod motion {
 /// Blend two colours (premultiplied), `t` in 0..1.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
+}
+
+// ---------------------------------------------------------------------------
+// Glass
+// ---------------------------------------------------------------------------
+
+/// Liquid-glass surfaces, as in HappyIP: drawn by egui alone, so they look the same on
+/// every renderer. A face that is very slightly see-through, a hairline edge, a soft
+/// shadow underneath, and a lit rim along the top where light catches it (`sheen`,
+/// painted after the contents).
+pub mod glass {
+    use egui::{pos2, Color32, Frame, Mesh, Painter, Rect, Shape, Stroke, Visuals};
+
+    /// The hairline around a glass surface.
+    pub fn edge(dark: bool) -> Color32 {
+        if dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(20) }
+    }
+
+    /// The face of a floating surface: the panel colour, lifted a little in dark themes
+    /// so it stands off the window, and only just see-through. (egui can't blur what is
+    /// behind it, and a table's text showing through a menu makes both hard to read.)
+    pub fn face(v: &Visuals) -> Color32 {
+        let lifted = if v.dark_mode { super::mix(v.panel_fill, Color32::WHITE, 0.035) } else { v.panel_fill };
+        lifted.gamma_multiply(0.985)
+    }
+
+    /// A floating glass surface (menu, card, toast). Follow its contents with `sheen`.
+    pub fn surface(v: &Visuals, radius: u8) -> Frame {
+        Frame::new().fill(face(v)).stroke(Stroke::new(1.0, edge(v.dark_mode))).corner_radius(radius).shadow(v.popup_shadow)
+    }
+
+    /// A well set into a panel, for a control's track or an inset group.
+    pub fn well(dark: bool) -> Color32 {
+        if dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(22) }
+    }
+
+    /// A wash of `fill` over `rect`, solid at one edge and clear at the other: laid over
+    /// the edge of a list, it says there is more that way.
+    pub fn fade(painter: &Painter, rect: Rect, fill: Color32, solid_at_top: bool) {
+        let fill = fill.to_opaque();
+        let (top, bottom) = if solid_at_top { (fill, Color32::TRANSPARENT) } else { (Color32::TRANSPARENT, fill) };
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), top);
+        mesh.colored_vertex(rect.right_top(), top);
+        mesh.colored_vertex(rect.right_bottom(), bottom);
+        mesh.colored_vertex(rect.left_bottom(), bottom);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    /// The lit rim along the top of a glass surface: brightest in the middle, fading
+    /// out before the corners.
+    pub fn sheen(painter: &Painter, rect: Rect, radius: f32, dark: bool) {
+        let color = if dark { Color32::from_white_alpha(64) } else { Color32::from_white_alpha(255) };
+        let (x0, x1) = (rect.left() + radius * 0.6, rect.right() - radius * 0.6);
+        if x1 <= x0 {
+            return;
+        }
+        let y = rect.top() + 0.75;
+        let mid = (x0 + x1) / 2.0;
+        let clear = Color32::TRANSPARENT;
+        let mut mesh = Mesh::default();
+        for (xa, xb, ca, cb) in [(x0, mid, clear, color), (mid, x1, color, clear)] {
+            let i = mesh.vertices.len() as u32;
+            mesh.colored_vertex(pos2(xa, y - 0.5), ca);
+            mesh.colored_vertex(pos2(xb, y - 0.5), cb);
+            mesh.colored_vertex(pos2(xb, y + 0.5), cb);
+            mesh.colored_vertex(pos2(xa, y + 0.5), ca);
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i, i + 2, i + 3);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// An on/off switch in the style of Apple's Liquid Glass toggles (HappyIP's): a capsule
+/// track that fills with the accent colour, and a glass knob that slides on a spring,
+/// stretches while it moves, and swells and clears like a lens while pressed.
+pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, ""));
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let v = ui.visuals();
+    let (dark, a) = (v.dark_mode, v.selection.stroke.color);
+    let enabled = ui.is_enabled();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
+
+    let (base_w, base_h, inset) = (25.0, 20.0, 2.0);
+    let (x_off, x_on) = (rect.left() + inset + base_w / 2.0, rect.right() - inset - base_w / 2.0);
+    let id = resp.id.with("knob");
+    let x = motion::spring(ui.ctx(), id, if *on { x_on } else { x_off });
+    let speed = motion::spring_speed(ui.ctx(), id);
+    let t = ((x - x_off) / (x_on - x_off)).clamp(0.0, 1.0);
+    let grow = motion::toggle(ui.ctx(), id.with("press"), pressed);
+
+    // Track: from a quiet well to the accent as the knob crosses.
+    let mut track = mix(glass::well(dark), a, t);
+    if resp.hovered() && enabled {
+        track = mix(track, if dark { Color32::WHITE } else { Color32::BLACK }, 0.06);
+    }
+    let p = ui.painter();
+    let radius = CornerRadius::same((rect.height() / 2.0) as u8);
+    p.rect_filled(rect, radius, dim(track));
+    p.rect_stroke(rect, radius, Stroke::new(1.0, dim(glass::edge(dark))), egui::StrokeKind::Inside);
+
+    // Knob: wider while moving and when pressed.
+    let w = base_w + (speed * 0.025).min(7.0) + grow * 6.0;
+    let h = base_h + grow * 3.0;
+    let knob = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(w, h));
+    let kr = CornerRadius::same((h / 2.0) as u8);
+    let shadow = Shadow { offset: [0, 2], blur: 7, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 55 }) };
+    p.add(shadow.as_shape(knob, kr));
+    // Glass face: near-white at rest, clearer when pressed so the track shows through.
+    p.rect_filled(knob, kr, dim(Color32::from_white_alpha((250.0 - grow * 120.0) as u8)));
+    let rim = if dark { Color32::from_white_alpha(140) } else { Color32::from_black_alpha(20) };
+    p.rect_stroke(knob, kr, Stroke::new(1.0, dim(mix(rim, Color32::from_white_alpha(230), grow))), egui::StrokeKind::Inside);
+    glass::sheen(p, knob.shrink2(vec2(0.0, 1.0)), h / 2.0, dark);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A switch with its label after it. Clicking the label flips it too.
+pub fn labeled_switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let mut r = switch(ui, on);
+        let l = ui.add(egui::Label::new(label).selectable(false).sense(Sense::click()));
+        if l.clicked() {
+            *on = !*on;
+            r.mark_changed();
+        }
+        r.union(l)
+    })
+    .inner
+}
+
+/// A capsule progress bar whose fill glides to its value and carries a moving
+/// highlight while it is working. `fraction` `None` means "busy, no amount known":
+/// a lit stretch sweeps along the track.
+pub fn progress(ui: &mut Ui, fraction: Option<f32>, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let ctx = ui.ctx().clone();
+    let v = ui.visuals();
+    let (dark, a) = (v.dark_mode, v.selection.stroke.color);
+    let r = CornerRadius::same(4);
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.rect_filled(rect, r, glass::well(dark));
+    p.rect_stroke(rect, r, Stroke::new(1.0, glass::edge(dark).gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    let moving = motion::enabled(&ctx);
+    let time = ctx.input(|i| i.time);
+    let lit = match fraction {
+        Some(f) => {
+            let target = (f.clamp(0.0, 1.0) * rect.width()) as f64;
+            let w = (motion::glide(&ctx, resp.id.with("fill"), target, f64::MAX) as f32).max(if f > 0.0 { 8.0 } else { 0.0 });
+            egui::Rect::from_min_size(rect.min, vec2(w.min(rect.width()), rect.height()))
+        }
+        None => {
+            // A stretch one third of the track wide, easing from end to end and back.
+            let t = if moving { ((time * 0.9).sin() * 0.5 + 0.5) as f32 } else { 0.5 };
+            let w = rect.width() / 3.0;
+            egui::Rect::from_min_size(egui::pos2(rect.left() + (rect.width() - w) * t, rect.top()), vec2(w, rect.height()))
+        }
+    };
+    if lit.width() > 0.5 {
+        p.rect_filled(lit, r, a);
+        glass::sheen(&p, lit, 4.0, true);
+        if moving && fraction.is_some_and(|f| f < 1.0) {
+            // A soft highlight travelling along the filled part.
+            let span = 46.0;
+            let x = lit.left() - span + ((time * 0.7).fract() as f32) * (lit.width() + span * 2.0);
+            let glow = Color32::from_white_alpha(70);
+            let mut mesh = egui::Mesh::default();
+            for (xa, xb, ca, cb) in [(x - span / 2.0, x, Color32::TRANSPARENT, glow), (x, x + span / 2.0, glow, Color32::TRANSPARENT)] {
+                let i = mesh.vertices.len() as u32;
+                mesh.colored_vertex(egui::pos2(xa, lit.top()), ca);
+                mesh.colored_vertex(egui::pos2(xb, lit.top()), cb);
+                mesh.colored_vertex(egui::pos2(xb, lit.bottom()), cb);
+                mesh.colored_vertex(egui::pos2(xa, lit.bottom()), ca);
+                mesh.add_triangle(i, i + 1, i + 2);
+                mesh.add_triangle(i, i + 2, i + 3);
+            }
+            p.with_clip_rect(lit.intersect(p.clip_rect())).add(egui::Shape::mesh(mesh));
+        }
+    }
+    if moving && fraction.is_none_or(|f| f < 1.0) {
+        ctx.request_repaint();
+    }
+    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +706,18 @@ pub fn section(ui: &mut Ui, title: &str) {
 }
 
 /// Standard dialog: title (with optional icon), body, and a right-aligned button row.
+/// A row of buttons along the bottom of a dialog or card, laid out from the right (so
+/// add the primary button first). It is only as tall as its buttons: a row that took
+/// all the height on offer would keep a window at its tallest once its contents shrank.
+pub fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        add(ui)
+    })
+    .inner
+}
+
 pub struct Dialog<'a> {
     id: &'a str,
     title: String,
@@ -482,10 +747,8 @@ impl<'a> Dialog<'a> {
     /// `body` draws the content; `buttons` draws the footer (laid out right-to-left,
     /// so add the primary button first).
     pub fn show<R>(self, ctx: &Context, body: impl FnOnce(&mut Ui) -> R, buttons: impl FnOnce(&mut Ui, &mut R)) -> DialogResult<R> {
-        let fill = ctx.global_style().visuals.window_fill;
-        let stroke = ctx.global_style().visuals.window_stroke;
-        let shadow = ctx.global_style().visuals.window_shadow;
-        let frame = Frame::new().fill(fill).stroke(stroke).shadow(shadow).corner_radius(12).inner_margin(Margin::same(20));
+        let v = ctx.global_style().visuals.clone();
+        let frame = glass::surface(&v, 16).fill(v.window_fill).shadow(v.window_shadow).inner_margin(Margin::same(20));
         let id = egui::Id::new(self.id);
         motion::backdrop(ctx, id, 90);
         let resp = egui::Modal::new(id)
@@ -503,12 +766,10 @@ impl<'a> Dialog<'a> {
                 ui.add_space(8.0);
                 let mut r = body(ui);
                 ui.add_space(14.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    buttons(ui, &mut r);
-                });
+                button_row(ui, |ui| buttons(ui, &mut r));
                 r
             });
+        glass::sheen(&ctx.layer_painter(resp.response.layer_id), resp.response.rect, 16.0, v.dark_mode);
         motion::pop_in(ctx, id, &resp.response);
         let dismissed = resp.should_close();
         DialogResult { inner: resp.inner, dismissed }
@@ -539,19 +800,14 @@ pub fn toast(ctx: &Context, text: &str, age_secs: f32, kind_warn: bool) {
         .fade_in(false)
         .show(ctx, |ui| {
             ui.set_opacity(alpha);
-            Frame::new()
-                .fill(v.window_fill)
-                .stroke(v.window_stroke)
-                .shadow(v.popup_shadow)
-                .corner_radius(10)
-                .inner_margin(Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_max_width(420.0);
-                    ui.horizontal(|ui| {
-                        ui.label(icon_text(icon, 16.0).color(color));
-                        ui.label(text);
-                    });
+            let r = glass::surface(&v, 12).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_max_width(420.0);
+                ui.horizontal(|ui| {
+                    ui.label(icon_text(icon, 16.0).color(color));
+                    ui.label(text);
                 });
+            });
+            glass::sheen(ui.painter(), r.response.rect, 12.0, v.dark_mode);
         });
     if age_secs < IN || age_secs >= SHOW {
         ctx.request_repaint();

@@ -31,3 +31,11 @@ strip = true
 
 [build-dependencies]
 winresource = "0.1.34"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The system menu bar. muda builds it; the AppKit bindings (which muda already brings
+# in) are for switching a menu item's key equivalent off and on, which muda can't do.
+muda = { version = "0.22", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSEvent", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }

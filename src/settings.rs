@@ -73,6 +73,9 @@ pub struct Settings {
     pub show_editor_pane: bool,
     pub show_toolbar: bool,
     pub check_updates: bool,
+    /// The version that ran last, so the first run of a newer one can say what's new.
+    /// Empty until a version that records it has run.
+    pub last_version: String,
     pub folders: Vec<String>,
     /// Path to the Faruma font for Dhivehi (blank = auto-detect).
     pub dhivehi_font: String,
@@ -110,12 +113,21 @@ impl Default for Settings {
             show_editor_pane: false,
             show_toolbar: true,
             check_updates: true,
+            last_version: String::new(),
             folders: Vec::new(),
             dhivehi_font: String::new(),
         }
     }
 }
 
+/// Tests get a throwaway folder, so driving the app headlessly can never read or
+/// overwrite the real settings.
+#[cfg(test)]
+pub fn config_dir() -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(format!("ficsv-test-{}", std::process::id())).join("config"))
+}
+
+#[cfg(not(test))]
 pub fn config_dir() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
@@ -127,6 +139,11 @@ pub fn config_dir() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     };
     base.map(|b| b.join("ficsv"))
+}
+
+/// Has FI CSV saved its settings on this machine before, that is, has it run here?
+pub fn exists() -> bool {
+    config_dir().is_some_and(|d| d.join("settings.json").exists())
 }
 
 impl Settings {

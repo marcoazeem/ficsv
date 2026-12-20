@@ -7,6 +7,9 @@ mod doc;
 mod formats;
 mod grid;
 mod jobs;
+mod menus;
+#[cfg(target_os = "macos")]
+mod native_menu;
 mod query;
 mod rtl;
 mod settings;
@@ -14,6 +17,7 @@ mod table;
 mod transforms;
 mod ui_kit;
 mod updater;
+mod whats_new;
 #[cfg(test)]
 mod tests;
 

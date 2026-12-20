@@ -1363,8 +1363,8 @@ fn paint_table(ui: &mut egui::Ui, id: &str, t: &StrTable, copy_label: Option<&st
             p.line_segment([rect.left_bottom(), rect.right_bottom()], line);
         }
         if let Some(label) = copy_label {
-            resp.context_menu(|ui| {
-                if ui.button(label).clicked() {
+            crate::menus::context(&resp, |ui| {
+                if crate::menus::item(ui, label, "", None).clicked() {
                     *copy = true;
                     ui.close();
                 }

@@ -42,6 +42,34 @@ fn t(id: &'static str, name: &'static str, params: Vec<Param>) -> Transform {
     Transform { id, name, params }
 }
 
+/// The Transform menu's submenus, in order.
+pub const GROUPS: &[&str] = &["Change Case", "Edit Text", "Numbers & Dates", "Fill & Generate", "Reshape, Split & Join"];
+
+/// The submenu a transform is listed under.
+pub fn group(id: &str) -> &'static str {
+    match id {
+        "upper_case" | "lower_case" | "title_case" | "upper_camel_case" | "lower_camel_case" | "upper_underscore_case" | "lower_underscore_case" => "Change Case",
+        "trim" | "acronym" | "keep_left" | "keep_right" | "keep_middle" | "prepend" | "append" => "Edit Text",
+        "zero_fill" | "remove_leading_zeros" | "number_format" | "set_decimals" | "convert_datetime" => "Numbers & Dates",
+        "fill_series" | "random_int" | "random_float" | "uuid" | "timestamp_now" => "Fill & Generate",
+        _ => "Reshape, Split & Join",
+    }
+}
+
+/// `transforms` as the Transform menu lists them: each submenu with the indices of its
+/// transforms, in their catalogue order.
+pub fn grouped(transforms: &[Transform]) -> Vec<(&'static str, Vec<usize>)> {
+    let mut out: Vec<(&'static str, Vec<usize>)> = GROUPS.iter().map(|&g| (g, Vec::new())).collect();
+    for (i, t) in transforms.iter().enumerate() {
+        match out.iter_mut().find(|(g, _)| *g == group(t.id)) {
+            Some((_, items)) => items.push(i),
+            None => out.push((group(t.id), vec![i])),
+        }
+    }
+    out.retain(|(_, items)| !items.is_empty());
+    out
+}
+
 /// Every transform, in menu order.
 pub fn all() -> Vec<Transform> {
     use ParamKind::*;
@@ -870,6 +898,22 @@ fn split(a: &Args, block: &[Vec<String>], vertical: bool) -> Result<TransformOut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_transform_is_in_one_submenu_and_none_is_long() {
+        let all = all();
+        let groups = grouped(&all);
+        assert_eq!(groups.iter().map(|(g, _)| *g).collect::<Vec<_>>(), GROUPS, "every submenu is used, in order");
+        let mut seen: Vec<usize> = groups.iter().flat_map(|(_, items)| items.clone()).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..all.len()).collect::<Vec<_>>(), "each transform is listed exactly once");
+        for (g, items) in &groups {
+            assert!((2..=10).contains(&items.len()), "{g} has {} transforms", items.len());
+        }
+        // The catch-all holds what it is named for, so a new transform isn't filed there unnoticed.
+        let last: Vec<&str> = groups.last().unwrap().1.iter().map(|&i| all[i].id).collect();
+        assert_eq!(last, ["copy_main_cell", "transpose_selection", "reshape_row_wise", "reshape_column_wise", "split_horizontal", "split_vertical", "join_horizontal", "join_vertical"]);
+    }
 
     fn pv(pairs: &[(&str, &str)]) -> ParamValues {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
