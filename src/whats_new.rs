@@ -346,8 +346,12 @@ mod tests {
         // Releases from before notes were written: nothing but downloads.
         assert_eq!(clean("## Downloads\n- **macOS**: `a.zip`\n\n**Full Changelog**: https://example.com"), "");
         assert_eq!(clean("\n\n**Full Changelog**: https://example.com\n"), "");
-        // What the workflow publishes is the notes file, the marker, then the rest.
-        assert_eq!(clean(&format!("{BUNDLED}\n{END_OF_NOTES}\n\n## Downloads\n…")), BUNDLED.trim());
+        // What the workflow publishes is the notes file, the marker, then the rest. The
+        // file has Windows line endings when git checks it out there.
+        let notes = BUNDLED.replace("\r\n", "\n");
+        for file in [notes.clone(), notes.replace('\n', "\r\n")] {
+            assert_eq!(clean(&format!("{file}\n{END_OF_NOTES}\n\n## Downloads\n…")), notes.trim());
+        }
     }
 
     /// The marker is written by the release workflow and read here: they must agree.
