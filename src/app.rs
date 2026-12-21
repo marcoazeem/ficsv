@@ -496,7 +496,7 @@ impl App {
         let i = self.active;
         let Some(d) = self.docs.get(i) else { return None };
         if d.read_only {
-            self.msg("File is read-only (File ▸ Toggle Read-Only)");
+            self.msg("File is read-only (File ▸ Manage File ▸ Read-Only)");
             return None;
         }
         if !d.ready() {
@@ -1021,6 +1021,14 @@ impl App {
             NewFile => {
                 self.docs.push(Document::new_empty(50, 10));
                 self.active = self.docs.len() - 1;
+            }
+            NewWindow => {
+                // The new window reads its settings from disk: let it start as this one is now.
+                self.settings.save();
+                let frame = ctx.input(|i| crate::window::next_to(i.viewport()));
+                if let Err(e) = crate::window::open(frame) {
+                    self.msg(format!("Couldn't open a new window: {e}"));
+                }
             }
             OpenFile => {
                 let mut dlg = rfd::FileDialog::new()

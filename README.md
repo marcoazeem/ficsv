@@ -28,7 +28,7 @@ Its feature set follows [Modern CSV](https://www.moderncsv.com/), including the 
 
 | Area | What's there |
 |---|---|
-| Files | Tabs, drag & drop (files or folders), recent files, folder sidebar, Go to File (fuzzy), Save / Save As / Save All / **Save Visible Data As**, reload, reload with different parameters, auto-reload on external change (refresh / ask / ignore), read-only toggle, duplicate / rename / move / delete, show in Finder/Explorer, open in text editor, open terminal, copy name/path |
+| Files | Tabs, **new window** (⌘⇧N / Ctrl+Shift+N), drag & drop (files or folders), recent files, folder sidebar, Go to File (fuzzy), Save / Save As / Save All / **Save Visible Data As**, reload, reload with different parameters, auto-reload on external change (refresh / ask / ignore), read-only toggle, duplicate / rename / move / delete, show in Finder/Explorer, open in text editor, open terminal, copy name/path |
 | Parsing | Delimiter auto-detect (`, ; tab \| space`, ASV), per-extension delimiters, RFC 4180 or "delimiter only", CRLF/LF, BOM. Encodings: UTF-8, UTF-16LE/BE, Windows-125x, ISO-8859-x, KOI8, Shift-JIS, EUC-JP/KR, GBK/GB18030, Big5 |
 | Saving | Choose delimiter, encoding, line ending, quoting (as needed / all / never) and BOM. Unedited files save byte-for-byte |
 | Editing | In-place editing, editor pane for multi-line cells, copy/cut/paste (TSV, with header), undo/redo for every operation, insert/remove/move/duplicate rows, columns and cells (incl. shift down/right/up/left), duplicate contents up/down, Add ID column |
@@ -77,6 +77,7 @@ cargo test --release perf_big_file -- --ignored --nocapture   # 5M-row benchmark
 | `src/formats.rs` | JSON/XML import/export, PDF writer |
 | `src/rtl.rs` | Bidi/RTL display, fallback fonts, Faruma |
 | `src/settings.rs` | Preferences + themes (saved to the user config dir) |
+| `src/window.rs` | New Window: each window is its own copy of the app, placed a step from the last |
 
 ## Known limitations
 

@@ -711,6 +711,20 @@ fn open_recent_lists_files_and_opens_them() {
     assert!(g.shows("No Recent Files"));
 }
 
+/// File ▸ New Window asks for another window and leaves this one as it was.
+#[test]
+fn new_window_is_in_the_file_menu() {
+    let opened = || crate::window::OPENED.with(|o| o.borrow().len());
+    let before = opened();
+    let p = tmp("new-window.csv", b"a,b\n1,2\n");
+    let mut g = Gui::new([1280.0, 800.0], &RECENT, &[p]);
+    g.click_text("File");
+    g.click_text("New Window");
+    assert_eq!(opened(), before + 1, "one more window was asked for");
+    assert!(g.popups().is_empty());
+    assert_eq!(g.app.open_titles(), vec!["new-window.csv".to_string()], "this window keeps its file");
+}
+
 /// A window too short for a menu: arrows appear, resting the pointer on one scrolls,
 /// and the last row can be reached and chosen.
 #[test]

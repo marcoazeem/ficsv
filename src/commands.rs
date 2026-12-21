@@ -31,6 +31,7 @@ const fn ks(m: Modifiers, k: Key) -> Option<KeyboardShortcut> {
 commands! {
     // ---- File ----
     NewFile => ("New File", "File", ks(CMD, Key::N)),
+    NewWindow => ("New Window", "File", ks(CMD_SHIFT, Key::N)),
     OpenFile => ("Open File…", "File", ks(CMD, Key::O)),
     OpenFolder => ("Open Folder…", "File", ks(CMD_ALT, Key::O)),
     CloseFolder => ("Close Folder", "File", None),
@@ -266,6 +267,7 @@ pub fn menu(name: &str) -> &'static [Entry] {
     match name {
         "File" => &[
             Item(NewFile),
+            Item(NewWindow),
             Item(OpenFile),
             Item(OpenFolder),
             Recent,
@@ -277,12 +279,10 @@ pub fn menu(name: &str) -> &'static [Entry] {
             Sub("Save Options", &[Item(SaveVisibleAs), Item(SaveParams)]),
             Sep,
             Sub("Reload", &[Item(Reload), Named(ReloadParams, "Reload with Different Parameters")]),
-            Named(ToggleReadOnly, "Read-Only"),
-            Sep,
             Sub("Import & Export", &[Item(ImportJsonXml), Item(ExportJsonXml), Item(ExportPdf)]),
             Item(Print),
             Sep,
-            Sub("Manage File", &[Item(DuplicateFile), Item(RenameFile), Item(MoveFile), Sep, Item(DeleteFile)]),
+            Sub("Manage File", &[Item(DuplicateFile), Item(RenameFile), Item(MoveFile), Named(ToggleReadOnly, "Read-Only"), Sep, Item(DeleteFile)]),
             Sub(
                 "Open Externally",
                 &[Named(ShowInFileSystem, "Show in File System"), Named(OpenInTextEditor, "Open in Text Editor"), Named(OpenTerminal, "Open Terminal Here")],
