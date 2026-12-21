@@ -505,7 +505,10 @@ impl Gui {
             input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
         }
         let (app, frame) = (&mut self.app, &mut self.frame);
-        let out = self.ctx.run_ui(input, |ui| app.ui(ui, frame));
+        let out = self.ctx.run_ui(input, |ui| {
+            app.logic(ui.ctx(), frame);
+            app.ui(ui, frame);
+        });
         if let Some(window) = out.viewport_output.get(&egui::ViewportId::ROOT) {
             self.window_commands.extend(window.commands.iter().cloned());
         }
@@ -931,6 +934,20 @@ fn an_update_being_installed_cannot_be_cancelled() {
 
 /// Installing does not restart the app: that is asked, and files with unsaved
 /// changes are asked about before anything closes.
+#[test]
+fn hidden_window_cancels_close_before_drawing_unsaved_prompt() {
+    use eframe::App as _;
+    let mut gui = Gui::new([1100.0, 700.0], &[], &[one_file("hidden-close")]);
+    gui.app.mark_unsaved();
+    let mut input = egui::RawInput::default();
+    let root = egui::ViewportId::ROOT;
+    input.viewports.entry(root).or_default().events.push(egui::ViewportEvent::Close);
+    let out = gui.ctx.run_ui(input, |ui| gui.app.logic(ui.ctx(), &mut gui.frame));
+    assert!(out.viewport_output[&root].commands.contains(&egui::ViewportCommand::CancelClose));
+    gui.settle();
+    assert!(gui.shows("Save changes to “people.csv”?"));
+}
+
 #[test]
 fn restarting_for_an_update_is_asked_and_unsaved_files_come_first() {
     let mut gui = Gui::new([1100.0, 700.0], &[], &[one_file("restart")]);

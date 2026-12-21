@@ -4289,18 +4289,8 @@ fn open_terminal(dir: &Path) -> Result<(), String> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.apply_theme(&ctx);
-        let title = match self.docs.get(self.active) {
-            Some(d) => format!("{}{} — {APP_NAME}", d.title(), if d.dirty { " •" } else { "" }),
-            None => APP_NAME.to_string(),
-        };
-        if self.window_title != title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.window_title = title;
-        }
-
+    // eframe processes close requests even when a hidden window skips ui().
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Quit confirmation for unsaved files.
         if ctx.input(|i| i.viewport().close_requested()) {
             let dirty: Vec<usize> =
@@ -4319,10 +4309,23 @@ impl eframe::App for App {
                 // observer throws an uncaught NSException (KVO removeObserver) on the run-loop
                 // pass after the winit window closes, which aborts the process and shows a
                 // crash report. Nothing else needs the window teardown, so skip it.
-                self.settings.save();
-                std::process::exit(0);
+                self.on_exit();
             }
         }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+        let title = match self.docs.get(self.active) {
+            Some(d) => format!("{}{} — {APP_NAME}", d.title(), if d.dirty { " •" } else { "" }),
+            None => APP_NAME.to_string(),
+        };
+        if self.window_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+
         // Drag and drop.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for p in dropped {
@@ -4445,5 +4448,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.settings.save();
+        // Also cover framework shutdown paths that bypass a viewport close request.
+        #[cfg(all(target_os = "macos", not(test)))]
+        std::process::exit(0);
     }
 }
