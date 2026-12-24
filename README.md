@@ -106,4 +106,27 @@ To ship an update:
 ## Download (manual)
 
 Prebuilt macOS (Apple Silicon / Intel) and Windows builds are attached to each [GitHub Release](../../releases).
-They are not notarized: on macOS right-click **FI CSV.app** → **Open** the first time; on Windows choose **More info → Run anyway** if SmartScreen warns.
+The macOS apps are signed with a Developer ID and notarized by Apple, so they open normally. The Windows build is not signed: choose **More info → Run anyway** if SmartScreen warns.
+
+### Signing the macOS app
+
+[`scripts/sign-macos.sh`](scripts/sign-macos.sh) signs an app, has Apple notarize it, and zips it:
+
+```sh
+xcrun notarytool store-credentials <profile> --apple-id <you> --team-id <team>   # once per Mac
+export MACOS_SIGN_IDENTITY="Developer ID Application" MACOS_NOTARY_PROFILE=<profile>
+./scripts/bundle-macos.sh target/release/ficsv dist
+./scripts/sign-macos.sh "dist/FI CSV.app" dist/ficsv-macos-arm64.zip
+```
+
+CI does the same for tagged releases when these repository secrets exist. Without them it falls back to an ad-hoc
+signature, and macOS warns people the first time they open the app.
+
+| Secret | Value |
+|---|---|
+| `DEVELOPER_ID_P12` | The *Developer ID Application* certificate and key, exported as .p12 and base64-encoded |
+| `DEVELOPER_ID_P12_PASSWORD` | The password set when exporting the .p12 |
+| `DEVELOPER_ID_IDENTITY` | The certificate name, e.g. `Developer ID Application: Name (TEAMID)` |
+| `NOTARY_APPLE_ID` | The Apple ID email |
+| `NOTARY_TEAM_ID` | The 10-character team ID |
+| `NOTARY_PASSWORD` | An app-specific password from account.apple.com |

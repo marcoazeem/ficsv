@@ -56,12 +56,48 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/${{ matrix.target }}/release/ficsv.exe "dist/FI CSV.exe"
           Compress-Archive -Path "dist/FI CSV.exe" -DestinationPath ${{ matrix.artifact }}.zip
+      # Releases are signed and notarized when the signing secrets exist (see README).
+      # Every other build gets an ad-hoc signature.
+      - name: Import signing certificate (macOS)
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        env:
+          CERT_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          IDENTITY: ${{ secrets.DEVELOPER_ID_IDENTITY }}
+          APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "::warning::No signing secrets: the macOS app is only ad-hoc signed."
+            exit 0
+          fi
+          : "${CERT_PASSWORD:?}" "${IDENTITY:?}" "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_PASSWORD:?}"
+          KEYCHAIN="$RUNNER_TEMP/ficsv.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          xcrun notarytool store-credentials ficsv --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD" --keychain "$KEYCHAIN"
+          {
+            echo "MACOS_SIGN_IDENTITY=$IDENTITY"
+            echo "MACOS_NOTARY_PROFILE=ficsv"
+            echo "MACOS_NOTARY_KEYCHAIN=$KEYCHAIN"
+          } >> "$GITHUB_ENV"
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
           ./scripts/bundle-macos.sh target/${{ matrix.target }}/release/ficsv dist
-          codesign --force --deep --sign - "dist/FI CSV.app"
-          ditto -c -k --norsrc --keepParent "dist/FI CSV.app" ${{ matrix.artifact }}.zip
+          ./scripts/sign-macos.sh "dist/FI CSV.app" ${{ matrix.artifact }}.zip
+      - name: Remove signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/ficsv.keychain-db" 2>/dev/null || true
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -89,6 +125,16 @@ jobs:
       # the marker has to stay as it is.
       - name: Write the release text
         run: |
+          # A notarized app has Apple's approval stapled on, as Contents/CodeResources.
+          notarized=yes
+          for zip in artifacts/ficsv-macos-*.zip; do
+            unzip -l "$zip" | grep -q 'FI CSV.app/Contents/CodeResources$' || notarized=no
+          done
+          if [ "$notarized" = yes ]; then
+            macos='- macOS: unzip and open **FI CSV.app**. It is signed and notarized.'
+          else
+            macos='- macOS: the app is not notarized. Unzip, then right-click **FI CSV.app** → **Open** the first time (or run `xattr -dr com.apple.quarantine "FI CSV.app"`).'
+          fi
           {
             cat WHATSNEW.md
             printf '\n%s\n\n' "<!-- end of what's new -->"
@@ -99,9 +145,11 @@ jobs:
           - **Windows (64-bit)**: `ficsv-windows-x64.zip`
           - **Linux (x86-64)**: `ficsv-linux-x64.zip` · **Linux (ARM64)**: `ficsv-linux-arm64.zip`
 
-          The builds are not notarized / code-signed with a paid certificate:
-          - macOS: unzip, then right-click **FI CSV.app** → **Open** the first time (or run `xattr -dr com.apple.quarantine "FI CSV.app"`).
-          - Windows: SmartScreen may warn — click **More info → Run anyway**.
+          Opening it the first time:
+          EOF
+            echo "$macos"
+            cat <<'EOF'
+          - Windows: the app is not signed, so SmartScreen may warn — click **More info → Run anyway**.
           - Linux: unzip and run `./install.sh` (installs to `~/.local/bin` with a menu entry), or just run `./ficsv`.
           EOF
           } > release-text.md
